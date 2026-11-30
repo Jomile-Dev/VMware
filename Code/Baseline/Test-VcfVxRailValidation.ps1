@@ -69,11 +69,20 @@ $ThrottleLimit = 1
 #                        factor for the N-1 evacuation-headroom estimate to
 #                        pass. Advisory only; dedupe/compression make raw
 #                        free-space math approximate.
+#   $ExpectedFcPathsPerLun
+#                        Number of paths every Fibre Channel LUN should have
+#                        (for example 4 = 2 HBAs x 2 array targets). 0 turns
+#                        the fixed check off; the baseline comparison still
+#                        flags any LUN whose path count has changed.
+#   $StorageEventHours   How far back to look for APD / PDL / lost-redundancy
+#                        storage events on each host.
 ###############################################################################
 
-$JumboFrameSize     = 8972
-$CertExpiryWarnDays = 60
-$VsanN1SafetyFactor = 1.25
+$JumboFrameSize        = 8972
+$CertExpiryWarnDays    = 60
+$VsanN1SafetyFactor    = 1.25
+$ExpectedFcPathsPerLun = 0
+$StorageEventHours     = 24
 
 ###############################################################################
 # ENVIRONMENT CONFIGURATION
@@ -334,6 +343,13 @@ function Export-CsvSafe {
     }
 
     end {
+        if ($items.Count -eq 0) {
+            # Always leave a file behind so a baseline comparison can tell
+            # "nothing was found" apart from "this was never collected".
+            Set-Content -Path $Path -Value '' -Encoding UTF8
+            return
+        }
+
         $items | Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
     }
 }
@@ -1393,12 +1409,30 @@ function Get-VsanCapacitySafe {
     }
 }
 
+function Import-CsvSafe {
+    # Import-Csv that treats an empty file (nothing found at collection time)
+    # as zero rows instead of erroring on a missing header.
+    param([Parameter(Mandatory)][string]$Path)
+
+    $raw = Get-Content -Path $Path -Raw -ErrorAction Stop
+
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        return
+    }
+
+    Import-Csv -Path $Path
+}
+
 function Compare-CsvFile {
     param(
         [Parameter(Mandatory)][string]$BaselineFile,
         [Parameter(Mandatory)][string]$CurrentFile,
         [Parameter(Mandatory)][string[]]$KeyProperties,
-        [Parameter(Mandatory)][string[]]$CompareProperties
+        [Parameter(Mandatory)][string[]]$CompareProperties,
+
+        # Also FAIL baseline records that no longer exist in the current run
+        # (a datastore, HBA or LUN that has disappeared).
+        [switch]$ReportMissing
     )
 
     if (-not (Test-Path $BaselineFile)) {
@@ -1419,8 +1453,8 @@ function Compare-CsvFile {
         }
     }
 
-    $baseline = Import-Csv $BaselineFile
-    $current = Import-Csv $CurrentFile
+    $baseline = @(Import-CsvSafe -Path $BaselineFile)
+    $current = @(Import-CsvSafe -Path $CurrentFile)
     $results = [System.Collections.Generic.List[object]]::new()
 
     foreach ($item in $current) {
@@ -1455,6 +1489,32 @@ function Compare-CsvFile {
                     Object     = $property
                     Key        = $key
                     Difference = "Expected='$($match.$property)' Actual='$($item.$property)'"
+                })
+            }
+        }
+    }
+
+    if ($ReportMissing) {
+        foreach ($item in $baseline) {
+            $match = $current |
+                Where-Object {
+                    $candidate = $_
+                    -not ($KeyProperties |
+                        Where-Object { $candidate.$_ -ne $item.$_ })
+                } |
+                Select-Object -First 1
+
+            if (-not $match) {
+                $key = (
+                    $KeyProperties |
+                    ForEach-Object { "$_=$($item.$_)" }
+                ) -join '; '
+
+                $results.Add([pscustomobject]@{
+                    Result     = 'FAIL'
+                    Object     = 'Missing from current run'
+                    Key        = $key
+                    Difference = 'The baseline record was not found in the current run.'
                 })
             }
         }
@@ -1674,6 +1734,15 @@ function Export-HostEvidence {
     Get-VmNetworkInventory -Location $HostObject |
         Export-CsvSafe -Path (Join-Path $folder 'VM-Networks.csv')
 
+    Get-DatastoreDetail -Hosts @($HostObject) |
+        Export-CsvSafe -Path (Join-Path $folder 'Datastores.csv')
+
+    Get-FcHbaDetail -Hosts @($HostObject) |
+        Export-CsvSafe -Path (Join-Path $folder 'FC-HBAs.csv')
+
+    Get-FcLunPathDetail -Hosts @($HostObject) |
+        Export-CsvSafe -Path (Join-Path $folder 'FC-LUN-Paths.csv')
+
     return $folder
 }
 
@@ -1847,6 +1916,354 @@ function Get-VMHostActiveTasks {
     return $tasks
 }
 
+function ConvertTo-WwnString {
+    # 64-bit FC world wide name -> 20:00:00:25:b5:aa:bb:cc
+    param($Value)
+
+    if ($null -eq $Value -or [string]$Value -eq '' -or [string]$Value -eq '0') {
+        return $null
+    }
+
+    $hex = '{0:x16}' -f [long]$Value
+
+    return (($hex -split '(..)' | Where-Object { $_ }) -join ':')
+}
+
+function Get-HostStorageDevice {
+    # One read of the host storage config (HBAs, LUNs, multipath). Shared by
+    # the HBA and LUN-path collectors so each host is only queried once each.
+    param([Parameter(Mandatory)]$HostObject)
+
+    $view = Get-View `
+        -Id $HostObject.Id `
+        -Property 'Config.StorageDevice' `
+        -ErrorAction Stop
+
+    if (-not $view.Config -or -not $view.Config.StorageDevice) {
+        return $null
+    }
+
+    return $view.Config.StorageDevice
+}
+
+function Get-DatastoreDetail {
+    # Every datastore this host has a mount entry for (vSAN, VMFS, NFS), with
+    # the host's own mount/access state and the LUN(s) behind each VMFS volume.
+    param([Parameter(Mandatory)]$Hosts)
+
+    foreach ($hostObject in $Hosts) {
+        if (-not (Test-HostQueryable -HostObject $hostObject)) {
+            Write-Warning ("Skipping datastore query for {0}: connection state is {1}." -f $hostObject.Name, $hostObject.ConnectionState)
+            continue
+        }
+
+        $hostMoRef = $hostObject.ExtensionData.MoRef.Value
+
+        foreach ($datastore in (Get-Datastore -RelatedObject $hostObject -ErrorAction Stop | Sort-Object Name)) {
+            $mount = @($datastore.ExtensionData.Host) |
+                Where-Object { $_ -and $_.Key.Value -eq $hostMoRef } |
+                Select-Object -First 1
+
+            $mounted    = $false
+            $accessible = $false
+            $accessMode = $null
+
+            if ($mount -and $mount.MountInfo) {
+                $mounted    = [bool]$mount.MountInfo.Mounted
+                $accessible = [bool]$mount.MountInfo.Accessible
+                $accessMode = [string]$mount.MountInfo.AccessMode
+            }
+
+            $extents = $null
+            $isLocal = $false
+            $info    = $datastore.ExtensionData.Info
+
+            if ($info -and $info.PSObject.Properties['Vmfs'] -and $info.Vmfs) {
+                $extents = (@($info.Vmfs.Extent) | ForEach-Object { $_.DiskName } | Sort-Object) -join ','
+
+                if ($info.Vmfs.PSObject.Properties['Local'] -and $info.Vmfs.Local) {
+                    $isLocal = $true
+                }
+            }
+            elseif ($info -and $info.PSObject.Properties['Nas'] -and $info.Nas) {
+                $extents = "$($info.Nas.RemoteHost):$($info.Nas.RemotePath)"
+            }
+
+            [pscustomobject]@{
+                Host       = $hostObject.Name
+                Name       = $datastore.Name
+                Type       = [string]$datastore.Type
+                Local      = $isLocal
+                Backing    = $extents
+                Mounted    = $mounted
+                Accessible = $accessible
+                AccessMode = $accessMode
+                CapacityGB = [math]::Round([double]$datastore.CapacityGB, 1)
+            }
+        }
+    }
+}
+
+function Get-FcHbaDetail {
+    param([Parameter(Mandatory)]$Hosts)
+
+    foreach ($hostObject in $Hosts) {
+        if (-not (Test-HostQueryable -HostObject $hostObject)) {
+            Write-Warning ("Skipping FC HBA query for {0}: connection state is {1}." -f $hostObject.Name, $hostObject.ConnectionState)
+            continue
+        }
+
+        $storage = Get-HostStorageDevice -HostObject $hostObject
+
+        if (-not $storage) {
+            continue
+        }
+
+        foreach ($hba in (@($storage.HostBusAdapter) | Where-Object { $_ -and $_.GetType().Name -match 'FibreChannelHba' } | Sort-Object Device)) {
+            [pscustomobject]@{
+                Host     = $hostObject.Name
+                Device   = $hba.Device
+                Model    = $hba.Model
+                Driver   = $hba.Driver
+                Status   = [string]$hba.Status
+                Speed    = [string]$hba.Speed
+                PortType = [string]$hba.PortType
+                PortWWN  = ConvertTo-WwnString $hba.PortWorldWideName
+                NodeWWN  = ConvertTo-WwnString $hba.NodeWorldWideName
+            }
+        }
+    }
+}
+
+function Get-FcLunPathDetail {
+    # One row per Fibre Channel LUN: path policy and how many paths are in
+    # each state, plus which HBAs carry them. Read from the host multipath
+    # config in one call instead of Get-ScsiLunPath per LUN.
+    param([Parameter(Mandatory)]$Hosts)
+
+    foreach ($hostObject in $Hosts) {
+        if (-not (Test-HostQueryable -HostObject $hostObject)) {
+            Write-Warning ("Skipping FC LUN path query for {0}: connection state is {1}." -f $hostObject.Name, $hostObject.ConnectionState)
+            continue
+        }
+
+        $storage = Get-HostStorageDevice -HostObject $hostObject
+
+        if (-not $storage -or -not $storage.MultipathInfo) {
+            continue
+        }
+
+        $lunByKey = @{}
+        foreach ($scsiLun in @($storage.ScsiLun)) {
+            if ($scsiLun) {
+                $lunByKey[$scsiLun.Key] = $scsiLun
+            }
+        }
+
+        $hbaByKey = @{}
+        foreach ($hba in @($storage.HostBusAdapter)) {
+            if ($hba) {
+                $hbaByKey[$hba.Key] = $hba.Device
+            }
+        }
+
+        $rows = foreach ($multipathLun in @($storage.MultipathInfo.Lun)) {
+            if (-not $multipathLun) {
+                continue
+            }
+
+            $paths = @($multipathLun.Path | Where-Object { $_ })
+
+            $fcPaths = @(
+                $paths | Where-Object {
+                    $_.Transport -and $_.Transport.GetType().Name -match 'FibreChannel'
+                }
+            )
+
+            if ($fcPaths.Count -eq 0) {
+                continue
+            }
+
+            $scsiLun = $lunByKey[$multipathLun.Lun]
+
+            $adapters = (
+                $fcPaths |
+                    ForEach-Object {
+                        if ($hbaByKey.ContainsKey($_.Adapter)) { $hbaByKey[$_.Adapter] } else { [string]$_.Adapter }
+                    } |
+                    Sort-Object -Unique
+            ) -join ','
+
+            $pathPolicy = if ($multipathLun.Policy) { [string]$multipathLun.Policy.Policy } else { $null }
+
+            [pscustomobject]@{
+                Host          = $hostObject.Name
+                CanonicalName = if ($scsiLun) { $scsiLun.CanonicalName } else { [string]$multipathLun.Id }
+                Vendor        = if ($scsiLun) { ([string]$scsiLun.Vendor).Trim() } else { $null }
+                Model         = if ($scsiLun) { ([string]$scsiLun.Model).Trim() } else { $null }
+                PathPolicy    = $pathPolicy
+                TotalPaths    = $fcPaths.Count
+                ActivePaths   = @($fcPaths | Where-Object { $_.State -eq 'active' }).Count
+                StandbyPaths  = @($fcPaths | Where-Object { $_.State -eq 'standby' }).Count
+                DeadPaths     = @($fcPaths | Where-Object { $_.State -eq 'dead' }).Count
+                DisabledPaths = @($fcPaths | Where-Object { $_.State -eq 'disabled' }).Count
+                Adapters      = $adapters
+            }
+        }
+
+        $rows | Sort-Object CanonicalName
+    }
+}
+
+function Test-DatastorePeerConsistency {
+    # Compare this host's mounted, accessible shared datastores with what the
+    # other hosts in the cluster see. Catches a datastore missing after a move
+    # even when there is no baseline. Local VMFS volumes are ignored.
+    param(
+        [Parameter(Mandatory)]$TargetHost,
+        [Parameter(Mandatory)]$Cluster,
+        [Parameter(Mandatory)]$AllHosts
+    )
+
+    try {
+        $targetId = $TargetHost.ExtensionData.MoRef.Value
+
+        $peerIds = @(
+            $AllHosts |
+                Where-Object {
+                    $_.ExtensionData.MoRef.Value -ne $targetId -and
+                    ($_.ConnectionState -eq 'Connected' -or $_.ConnectionState -eq 'Maintenance')
+                } |
+                ForEach-Object { $_.ExtensionData.MoRef.Value }
+        )
+
+        if ($peerIds.Count -eq 0) {
+            return [pscustomobject]@{
+                Result = 'INFO'
+                Detail = 'No other connected host in the cluster to compare against.'
+            }
+        }
+
+        $majority  = [math]::Floor($peerIds.Count / 2) + 1
+        $expected  = [System.Collections.Generic.List[string]]::new()
+        $missing   = [System.Collections.Generic.List[string]]::new()
+        $hostOnly  = [System.Collections.Generic.List[string]]::new()
+        $targetCnt = 0
+
+        foreach ($datastore in (Get-Datastore -RelatedObject $Cluster -ErrorAction Stop | Sort-Object Name)) {
+            $info = $datastore.ExtensionData.Info
+
+            if ($info -and $info.PSObject.Properties['Vmfs'] -and $info.Vmfs -and
+                $info.Vmfs.PSObject.Properties['Local'] -and $info.Vmfs.Local) {
+                continue
+            }
+
+            $okIds = @(
+                @($datastore.ExtensionData.Host) |
+                    Where-Object { $_ -and $_.MountInfo -and $_.MountInfo.Mounted -and $_.MountInfo.Accessible } |
+                    ForEach-Object { $_.Key.Value }
+            )
+
+            $peerOk   = @($okIds | Where-Object { $peerIds -contains $_ }).Count
+            $targetOk = $okIds -contains $targetId
+
+            if ($targetOk) {
+                $targetCnt++
+            }
+
+            if ($peerOk -ge $majority) {
+                $expected.Add($datastore.Name)
+
+                if (-not $targetOk) {
+                    $missing.Add($datastore.Name)
+                }
+            }
+            elseif ($targetOk -and $peerOk -eq 0) {
+                $hostOnly.Add($datastore.Name)
+            }
+        }
+
+        $detail = "Host has $targetCnt shared datastore(s) mounted and accessible; $($expected.Count) are seen by most of the $($peerIds.Count) peer host(s)."
+
+        if ($missing.Count -gt 0) {
+            return [pscustomobject]@{
+                Result = 'FAIL'
+                Detail = "$detail Missing or inaccessible on this host: $($missing -join ', ')."
+            }
+        }
+
+        if ($hostOnly.Count -gt 0) {
+            return [pscustomobject]@{
+                Result = 'WARN'
+                Detail = "$detail Mounted only on this host (no peer sees them): $($hostOnly -join ', ')."
+            }
+        }
+
+        return [pscustomobject]@{
+            Result = 'PASS'
+            Detail = $detail
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Result = 'WARN'
+            Detail = "Could not compare datastores with peer hosts: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Get-VMHostStorageEventsSafe {
+    # APD / PDL / lost-path and lost-redundancy events raised by the host. A
+    # move can legitimately raise some of these; check the timestamps against
+    # the move window and make sure none are after the host came back.
+    param(
+        [Parameter(Mandatory)]$HostObject,
+        [int]$Hours = 24
+    )
+
+    $pattern = 'esx\.problem\.(storage\.apd|storage\.connectivity\.lost|storage\.redundancy\.(lost|degraded)|scsi\.device\.state\.permanentloss|scsi\.device\.state\.off|vmfs\.heartbeat\.timedout)'
+
+    try {
+        $events = @(
+            Get-VIEvent `
+                -Entity $HostObject `
+                -Start (Get-Date).AddHours(-$Hours) `
+                -MaxSamples 5000 `
+                -ErrorAction Stop |
+                Where-Object {
+                    $_.PSObject.Properties['EventTypeId'] -and
+                    [string]$_.EventTypeId -match $pattern
+                } |
+                Sort-Object CreatedTime
+        )
+
+        if ($events.Count -eq 0) {
+            return [pscustomobject]@{
+                Result = 'PASS'
+                Detail = "No APD, PDL, lost-path or lost-redundancy events in the last $Hours hour(s)."
+            }
+        }
+
+        $latest  = $events | Select-Object -Last 1
+        $summary = (
+            $events |
+                Group-Object EventTypeId |
+                ForEach-Object { "$($_.Name) x$($_.Count)" }
+        ) -join '; '
+
+        return [pscustomobject]@{
+            Result = 'WARN'
+            Detail = "$($events.Count) storage event(s) in the last $Hours hour(s): $summary. Latest at $($latest.CreatedTime): $($latest.FullFormattedMessage)"
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            Result = 'WARN'
+            Detail = "Could not read storage events: $($_.Exception.Message)"
+        }
+    }
+}
+
 function Get-HostChecks {
     param(
         [Parameter(Mandatory)]$TargetHost,
@@ -1867,6 +2284,11 @@ function Get-HostChecks {
     if ($null -eq $jumboSize) { $jumboSize = 8972 }
     if ($null -eq $certWarn)  { $certWarn  = 60 }
     if ($null -eq $n1Factor)  { $n1Factor  = 1.25 }
+
+    $fcPathsExpected = Get-Variable -Name ExpectedFcPathsPerLun -ValueOnly -ErrorAction SilentlyContinue
+    $storageHours    = Get-Variable -Name StorageEventHours     -ValueOnly -ErrorAction SilentlyContinue
+    if ($null -eq $fcPathsExpected) { $fcPathsExpected = 0 }
+    if ($null -eq $storageHours)    { $storageHours    = 24 }
 
     # Physical NICs that are actually assigned as distributed switch uplinks.
     # A NIC that is down but not an uplink is a spare and is not a fault.
@@ -2117,6 +2539,162 @@ function Get-HostChecks {
         Detail = $repairTimer.Detail
     })
 
+    ###########################################################################
+    # Datastores and Fibre Channel SAN
+    ###########################################################################
+
+    $datastores = @(Get-DatastoreDetail -Hosts @($TargetHost))
+
+    $typeCounts = (
+        $datastores |
+            Group-Object Type |
+            Sort-Object Name |
+            ForEach-Object { "$($_.Name)=$($_.Count)" }
+    ) -join ', '
+
+    $checks.Add([pscustomobject]@{
+        Check  = 'Datastore count'
+        Result = 'INFO'
+        Detail = "Total=$($datastores.Count)" + $(if ($typeCounts) { " ($typeCounts)" } else { '' })
+    })
+
+    foreach ($datastore in $datastores) {
+        $checks.Add([pscustomobject]@{
+            Check  = "Datastore $($datastore.Name)"
+            Result = if ($datastore.Mounted -and $datastore.Accessible) { 'PASS' } else { 'FAIL' }
+            Detail = "Type=$($datastore.Type); Mounted=$($datastore.Mounted); Accessible=$($datastore.Accessible); Backing=$($datastore.Backing)"
+        })
+    }
+
+    $peerDatastores = Test-DatastorePeerConsistency -TargetHost $TargetHost -Cluster $Cluster -AllHosts $AllHosts
+
+    $checks.Add([pscustomobject]@{
+        Check  = 'Shared datastores vs cluster peers'
+        Result = $peerDatastores.Result
+        Detail = $peerDatastores.Detail
+    })
+
+    $fcHbas = @(Get-FcHbaDetail -Hosts @($TargetHost))
+
+    if ($fcHbas.Count -eq 0) {
+        $checks.Add([pscustomobject]@{
+            Check  = 'FC HBA'
+            Result = 'INFO'
+            Detail = 'No Fibre Channel HBA found on this host.'
+        })
+    }
+
+    foreach ($hba in $fcHbas) {
+        $checks.Add([pscustomobject]@{
+            Check  = "FC HBA $($hba.Device)"
+            Result = if ($hba.Status -eq 'online') { 'PASS' } else { 'FAIL' }
+            Detail = "Status=$($hba.Status); Speed=$($hba.Speed); PortWWN=$($hba.PortWWN); Model=$($hba.Model)"
+        })
+    }
+
+    $fcLuns = @(Get-FcLunPathDetail -Hosts @($TargetHost))
+
+    if ($fcLuns.Count -gt 0) {
+        # LUN -> datastore name, so a path problem says which datastore it hits.
+        $datastoreByLun = @{}
+        foreach ($datastore in $datastores) {
+            if ($datastore.Type -eq 'VMFS' -and $datastore.Backing) {
+                foreach ($disk in ($datastore.Backing -split ',')) {
+                    $datastoreByLun[$disk] = $datastore.Name
+                }
+            }
+        }
+
+        $badLuns = [System.Collections.Generic.List[object]]::new()
+
+        foreach ($lun in $fcLuns) {
+            $reasons = [System.Collections.Generic.List[string]]::new()
+            $lunResult = 'PASS'
+
+            if ($lun.DeadPaths -gt 0) {
+                $reasons.Add("$($lun.DeadPaths) dead path(s)")
+                $lunResult = 'FAIL'
+            }
+
+            if ($lun.ActivePaths -eq 0) {
+                $reasons.Add('no active path')
+                $lunResult = 'FAIL'
+            }
+
+            if ($fcPathsExpected -gt 0 -and $lun.TotalPaths -lt $fcPathsExpected) {
+                $reasons.Add("$($lun.TotalPaths) of $fcPathsExpected expected paths")
+                if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
+            }
+
+            if (@($lun.Adapters -split ',').Count -lt 2 -and $fcHbas.Count -ge 2) {
+                $reasons.Add("all paths on one HBA ($($lun.Adapters))")
+                if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
+            }
+
+            if ($lunResult -ne 'PASS') {
+                $badLuns.Add([pscustomobject]@{
+                    Lun     = $lun
+                    Result  = $lunResult
+                    Reasons = $reasons -join '; '
+                })
+            }
+        }
+
+        $pathCounts = (
+            $fcLuns |
+                Group-Object TotalPaths |
+                Sort-Object { [int]$_.Name } |
+                ForEach-Object { "$($_.Name) paths x$($_.Count) LUN(s)" }
+        ) -join ', '
+
+        $summaryResult = if (@($badLuns | Where-Object Result -eq 'FAIL').Count -gt 0) {
+            'FAIL'
+        }
+        elseif ($badLuns.Count -gt 0) {
+            'WARN'
+        }
+        else {
+            'PASS'
+        }
+
+        $checks.Add([pscustomobject]@{
+            Check  = 'FC LUN paths'
+            Result = $summaryResult
+            Detail = "$($fcLuns.Count) FC LUN(s); $pathCounts; $($badLuns.Count) with problems."
+        })
+
+        # One row per problem LUN only, so a healthy host stays readable.
+        foreach ($bad in $badLuns) {
+            $lun = $bad.Lun
+            $dsName = if ($datastoreByLun.ContainsKey($lun.CanonicalName)) { $datastoreByLun[$lun.CanonicalName] } else { 'no datastore' }
+
+            $checks.Add([pscustomobject]@{
+                Check  = "FC LUN $($lun.CanonicalName)"
+                Result = $bad.Result
+                Detail = (
+                    "$($bad.Reasons). Datastore=$dsName; Total=$($lun.TotalPaths); " +
+                    "Active=$($lun.ActivePaths); Standby=$($lun.StandbyPaths); Dead=$($lun.DeadPaths); " +
+                    "HBAs=$($lun.Adapters); Policy=$($lun.PathPolicy)"
+                )
+            })
+        }
+    }
+    elseif ($fcHbas.Count -gt 0) {
+        $checks.Add([pscustomobject]@{
+            Check  = 'FC LUN paths'
+            Result = 'WARN'
+            Detail = 'FC HBAs are present but no FC LUNs are visible. Check zoning and LUN masking, and rescan storage.'
+        })
+    }
+
+    $storageEvents = Get-VMHostStorageEventsSafe -HostObject $TargetHost -Hours $storageHours
+
+    $checks.Add([pscustomobject]@{
+        Check  = 'Storage APD/PDL/redundancy events'
+        Result = $storageEvents.Result
+        Detail = $storageEvents.Detail
+    })
+
     return $checks
 }
 
@@ -2205,6 +2783,27 @@ function Invoke-HostValidation {
                 'VsanEnabled',
                 'Management'
             )
+
+        $comparisons += Compare-CsvFile `
+            -BaselineFile (Join-Path $baselineHostFolder 'Datastores.csv') `
+            -CurrentFile (Join-Path $hostFolder 'Datastores.csv') `
+            -KeyProperties @('Host', 'Name') `
+            -CompareProperties @('Type', 'Backing', 'Mounted', 'Accessible') `
+            -ReportMissing
+
+        $comparisons += Compare-CsvFile `
+            -BaselineFile (Join-Path $baselineHostFolder 'FC-HBAs.csv') `
+            -CurrentFile (Join-Path $hostFolder 'FC-HBAs.csv') `
+            -KeyProperties @('Host', 'Device') `
+            -CompareProperties @('PortWWN', 'Status', 'Speed') `
+            -ReportMissing
+
+        $comparisons += Compare-CsvFile `
+            -BaselineFile (Join-Path $baselineHostFolder 'FC-LUN-Paths.csv') `
+            -CurrentFile (Join-Path $hostFolder 'FC-LUN-Paths.csv') `
+            -KeyProperties @('Host', 'CanonicalName') `
+            -CompareProperties @('TotalPaths', 'DeadPaths', 'PathPolicy', 'Adapters') `
+            -ReportMissing
 
         $comparisons |
             Export-Csv `
@@ -2337,6 +2936,14 @@ function Invoke-HostValidationParallel {
         'Get-VMHostActiveTasks'
         'Get-VsanStretchedFaultDomainSafe'
         'Get-VsanRepairTimerSafe'
+        'ConvertTo-WwnString'
+        'Get-HostStorageDevice'
+        'Get-DatastoreDetail'
+        'Get-FcHbaDetail'
+        'Get-FcLunPathDetail'
+        'Test-DatastorePeerConsistency'
+        'Get-VMHostStorageEventsSafe'
+        'Import-CsvSafe'
         'Compare-CsvFile'
         'Write-HtmlReport'
         'Export-HostEvidence'
