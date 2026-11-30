@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     Connects to each vCenter in $vCenterServers using a shared Import-Clixml credential,
-    reads guestinfo.appInfo from each VM, finds sqlservr processes, maps the file version
-    to a SQL Server release, exports to CSV and emails an HTML summary with the CSV attached.
+    reads guestinfo.appInfo from each VM, finds sqlservr processes, reports the sqlservr
+    file version, exports to CSV and emails an HTML summary with the CSV attached.
     The CSV is deleted only if the email sends successfully.
 #>
 
@@ -32,25 +32,10 @@ $SMTPServer   = '<smtp-server>'
 $SMTPPort     = 25
 $UseSSL       = $true
 
+
 # ============================================================================
 # FUNCTIONS
 # ============================================================================
-
-function Get-SqlRelease {
-    param([string]$Version)
-
-    $major = ($Version -split '\.')[0]
-    switch ($major) {
-        '17' { 'SQL Server 2025' }
-        '16' { 'SQL Server 2022' }
-        '15' { 'SQL Server 2019' }
-        '14' { 'SQL Server 2017' }
-        '13' { 'SQL Server 2016' }
-        '12' { 'SQL Server 2014' }
-        '11' { 'SQL Server 2012' }
-        default { 'Unknown' }
-    }
-}
 
 function ConvertTo-HtmlSafe {
     param([object]$Value)
@@ -130,14 +115,11 @@ foreach ($vc in $vCenterServers) {
 
             foreach ($p in $sqlProcs) {
                 $Results.Add([pscustomobject]@{
-                    vCenter     = $vc
                     VMName      = $v.Name
                     Cluster     = $cluster
                     GuestOS     = $v.Config.GuestFullName
                     Process     = $p.a
-                    FileVersion = $p.v
-                    SqlRelease  = Get-SqlRelease -Version $p.v
-                    PublishTime = $appInfo.publishTime
+                    Version     = $p.v
                 })
             }
         }
@@ -164,12 +146,12 @@ foreach ($vc in $vCenterServers) {
 # EXPORT CSV
 # ============================================================================
 
-$Results = $Results | Sort-Object vCenter, VMName
+$Results = $Results | Sort-Object VMName
 $Results | Export-Csv -Path $CsvPath -NoTypeInformation -Encoding UTF8
 Write-Host "`nCSV exported: $CsvPath" -ForegroundColor Green
 
 # Console output
-$Results | Format-Table vCenter, VMName, Cluster, FileVersion, SqlRelease -AutoSize
+$Results | Format-Table VMName, Cluster, GuestOS, Version -AutoSize
 
 # ============================================================================
 # EMAIL
@@ -177,8 +159,8 @@ $Results | Format-Table vCenter, VMName, Cluster, FileVersion, SqlRelease -AutoS
 
 if ($SendEmail) {
 
-    $uniqueSqlVms = ($Results | Select-Object vCenter, VMName -Unique).Count
-    $releaseGroups = $Results | Group-Object SqlRelease | Sort-Object Name
+    $uniqueSqlVms = ($Results | Select-Object VMName -Unique).Count
+    $versionGroups = $Results | Group-Object Version | Sort-Object Name
 
     $style = @"
 <style>
@@ -213,23 +195,21 @@ if ($SendEmail) {
     }
     $html += "</table>"
 
-    # By release
-    $html += "<h3>By SQL Server Release</h3><table><tr><th>Release</th><th>Count</th></tr>"
-    foreach ($g in $releaseGroups) {
+    # By version
+    $html += "<h3>By SQL Server Version</h3><table><tr><th>Version</th><th>Count</th></tr>"
+    foreach ($g in $versionGroups) {
         $html += "<tr><td>$(ConvertTo-HtmlSafe $g.Name)</td><td>$($g.Count)</td></tr>"
     }
     $html += "</table>"
 
     # Detail
-    $html += "<h3>Detail</h3><table><tr><th>vCenter</th><th>VM Name</th><th>Cluster</th><th>Guest OS</th><th>File Version</th><th>SQL Release</th></tr>"
+    $html += "<h3>Detail</h3><table><tr><th>VM Name</th><th>Cluster</th><th>Guest OS</th><th>Version</th></tr>"
     foreach ($r in $Results) {
         $html += "<tr>"
-        $html += "<td>$(ConvertTo-HtmlSafe $r.vCenter)</td>"
         $html += "<td>$(ConvertTo-HtmlSafe $r.VMName)</td>"
         $html += "<td>$(ConvertTo-HtmlSafe $r.Cluster)</td>"
         $html += "<td>$(ConvertTo-HtmlSafe $r.GuestOS)</td>"
-        $html += "<td>$(ConvertTo-HtmlSafe $r.FileVersion)</td>"
-        $html += "<td>$(ConvertTo-HtmlSafe $r.SqlRelease)</td>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.Version)</td>"
         $html += "</tr>"
     }
     $html += "</table>"
