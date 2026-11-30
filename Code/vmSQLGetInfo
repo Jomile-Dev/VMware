@@ -26,6 +26,7 @@ $CsvPath    = Join-Path -Path $PSScriptRoot -ChildPath "SqlServerAppInfoReport_$
 # Email configuration
 $SendEmail    = $true
 $EmailTo      = @('<recipient@domain>')
+$EmailCc      = @('<cc-recipient@domain>')   # Set to @() for no CC
 $EmailFrom    = '<sender@domain>'
 $EmailSubject = "SQL Server Inventory (VMware Tools appInfo) - $(Get-Date -Format 'yyyy-MM-dd')"
 $SMTPServer   = '<smtp-server>'
@@ -229,10 +230,12 @@ if ($SendEmail) {
         ErrorAction = 'Stop'
     }
     if ($UseSSL) { $mailParams['UseSsl'] = $true }
+    if ($EmailCc -and $EmailCc.Count -gt 0) { $mailParams['Cc'] = $EmailCc }
 
     try {
         Send-MailMessage @mailParams
         Write-Host "`nEmail sent successfully to $($EmailTo -join ', ')" -ForegroundColor Green
+        if ($mailParams.ContainsKey('Cc')) { Write-Host "CC: $($EmailCc -join ', ')" -ForegroundColor Green }
 
         Remove-Item -Path $CsvPath -Force -ErrorAction SilentlyContinue
         Write-Host "CSV removed: $CsvPath" -ForegroundColor Green
