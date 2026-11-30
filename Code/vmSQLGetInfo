@@ -1,0 +1,267 @@
+<#
+.SYNOPSIS
+    Reports SQL Server instances detected via VMware Tools appInfo across multiple vCenters.
+
+.DESCRIPTION
+    Connects to each vCenter in $vCenterServers using a shared Import-Clixml credential,
+    reads guestinfo.appInfo from each VM, finds sqlservr processes, maps the file version
+    to a SQL Server release, exports to CSV and emails an HTML summary with the CSV attached.
+    The CSV is deleted only if the email sends successfully.
+#>
+
+# ============================================================================
+# VARIABLES
+# ============================================================================
+
+$vCenterServers = @(
+    '<vcenter-01-fqdn>',
+    '<vcenter-02-fqdn>'
+)
+
+$CredentialPath = '<path-to-credential>.xml'
+
+$ReportDate = Get-Date -Format 'yyyyMMdd_HHmm'
+$CsvPath    = Join-Path -Path $PSScriptRoot -ChildPath "SqlServerAppInfoReport_$ReportDate.csv"
+
+# Email configuration
+$SendEmail    = $true
+$EmailTo      = @('<recipient@domain>')
+$EmailFrom    = '<sender@domain>'
+$EmailSubject = "SQL Server Inventory (VMware Tools appInfo) - $(Get-Date -Format 'yyyy-MM-dd')"
+$SMTPServer   = '<smtp-server>'
+$SMTPPort     = 25
+$UseSSL       = $true
+
+# ============================================================================
+# FUNCTIONS
+# ============================================================================
+
+function Get-SqlRelease {
+    param([string]$Version)
+
+    $major = ($Version -split '\.')[0]
+    switch ($major) {
+        '17' { 'SQL Server 2025' }
+        '16' { 'SQL Server 2022' }
+        '15' { 'SQL Server 2019' }
+        '14' { 'SQL Server 2017' }
+        '13' { 'SQL Server 2016' }
+        '12' { 'SQL Server 2014' }
+        '11' { 'SQL Server 2012' }
+        default { 'Unknown' }
+    }
+}
+
+function ConvertTo-HtmlSafe {
+    param([object]$Value)
+    if ($null -eq $Value) { return '' }
+    [System.Net.WebUtility]::HtmlEncode([string]$Value)
+}
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+Write-Host '========================================' -ForegroundColor Cyan
+Write-Host 'SQL Server Inventory via VMware Tools appInfo' -ForegroundColor Cyan
+Write-Host "========================================`n" -ForegroundColor Cyan
+
+if (-not (Test-Path -Path $CredentialPath)) {
+    Write-Error "Credential file not found: $CredentialPath"
+    exit 1
+}
+$Credential = Import-Clixml -Path $CredentialPath
+
+$Results         = [System.Collections.Generic.List[object]]::new()
+$VcSummary       = [System.Collections.Generic.List[object]]::new()
+$FailedVCenters  = [System.Collections.Generic.List[string]]::new()
+
+foreach ($vc in $vCenterServers) {
+    Write-Host "Connecting to $vc..." -ForegroundColor Yellow
+    try {
+        $conn = Connect-VIServer -Server $vc -Credential $Credential -ErrorAction Stop
+    }
+    catch {
+        Write-Warning "Failed to connect to $vc : $($_.Exception.Message)"
+        $FailedVCenters.Add($vc)
+        continue
+    }
+
+    try {
+        # Host -> Cluster lookup
+        $clusterLookup = @{}
+        Get-View -Server $conn -ViewType ClusterComputeResource -Property Name, Host | ForEach-Object {
+            $clusterName = $_.Name
+            foreach ($h in $_.Host) { $clusterLookup[$h.Value] = $clusterName }
+        }
+
+        $vmViews = Get-View -Server $conn -ViewType VirtualMachine -Property Name, Runtime.PowerState, Runtime.Host, Config.GuestFullName, Config.ExtraConfig, Config.Template |
+            Where-Object { -not $_.Config.Template }
+
+        $poweredOn   = 0
+        $noAppInfo   = 0
+        $sqlVmCount  = 0
+
+        foreach ($v in $vmViews) {
+            if ($v.Runtime.PowerState -ne 'poweredOn') { continue }
+            $poweredOn++
+
+            $raw = ($v.Config.ExtraConfig | Where-Object { $_.Key -eq 'guestinfo.appInfo' }).Value
+            if (-not $raw) { $noAppInfo++; continue }
+
+            try {
+                $appInfo = $raw | ConvertFrom-Json -ErrorAction Stop
+            }
+            catch {
+                Write-Warning "$($v.Name): appInfo could not be parsed as JSON."
+                $noAppInfo++
+                continue
+            }
+
+            $sqlProcs = $appInfo.applications |
+                Where-Object { $_.a -match 'sqlservr' } |
+                Select-Object -Property a, v -Unique
+
+            if (-not $sqlProcs) { continue }
+            $sqlVmCount++
+
+            $cluster = $clusterLookup[$v.Runtime.Host.Value]
+            if (-not $cluster) { $cluster = 'N/A' }
+
+            foreach ($p in $sqlProcs) {
+                $Results.Add([pscustomobject]@{
+                    vCenter     = $vc
+                    VMName      = $v.Name
+                    Cluster     = $cluster
+                    GuestOS     = $v.Config.GuestFullName
+                    Process     = $p.a
+                    FileVersion = $p.v
+                    SqlRelease  = Get-SqlRelease -Version $p.v
+                    PublishTime = $appInfo.publishTime
+                })
+            }
+        }
+
+        $VcSummary.Add([pscustomobject]@{
+            vCenter        = $vc
+            PoweredOnVMs   = $poweredOn
+            SqlVMs         = $sqlVmCount
+            NoAppInfoData  = $noAppInfo
+        })
+
+        Write-Host "  $vc : $sqlVmCount SQL VM(s) found, $noAppInfo powered-on VM(s) with no appInfo data" -ForegroundColor Green
+    }
+    catch {
+        Write-Warning "Error collecting data from $vc : $($_.Exception.Message)"
+        $FailedVCenters.Add($vc)
+    }
+    finally {
+        Disconnect-VIServer -Server $conn -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
+# ============================================================================
+# EXPORT CSV
+# ============================================================================
+
+$Results = $Results | Sort-Object vCenter, VMName
+$Results | Export-Csv -Path $CsvPath -NoTypeInformation -Encoding UTF8
+Write-Host "`nCSV exported: $CsvPath" -ForegroundColor Green
+
+# Console output
+$Results | Format-Table vCenter, VMName, Cluster, FileVersion, SqlRelease -AutoSize
+
+# ============================================================================
+# EMAIL
+# ============================================================================
+
+if ($SendEmail) {
+
+    $uniqueSqlVms = ($Results | Select-Object vCenter, VMName -Unique).Count
+    $releaseGroups = $Results | Group-Object SqlRelease | Sort-Object Name
+
+    $style = @"
+<style>
+    body  { font-family: Segoe UI, Arial, sans-serif; font-size: 13px; color: #222; }
+    h2    { color: #1F4E79; }
+    h3    { color: #1F4E79; margin-top: 20px; }
+    table { border-collapse: collapse; margin-bottom: 15px; }
+    th    { background-color: #1F4E79; color: #ffffff; padding: 6px 10px; text-align: left; border: 1px solid #1F4E79; }
+    td    { padding: 5px 10px; border: 1px solid #cccccc; }
+    tr:nth-child(even) td { background-color: #f2f6fa; }
+    .summary { background-color: #f2f6fa; border-left: 4px solid #1F4E79; padding: 10px 15px; margin-bottom: 15px; }
+    .warn    { color: #b00020; }
+</style>
+"@
+
+    $html = "<html><head>$style</head><body>"
+    $html += "<h2>SQL Server Inventory (VMware Tools appInfo)</h2>"
+    $html += "<div class='summary'>"
+    $html += "<strong>Report Date:</strong> $(Get-Date -Format 'yyyy-MM-dd HH:mm')<br>"
+    $html += "<strong>vCenters Queried:</strong> $($vCenterServers.Count)<br>"
+    $html += "<strong>VMs with SQL Server Running:</strong> $uniqueSqlVms<br>"
+    $html += "<strong>SQL Processes Detected:</strong> $($Results.Count)"
+    if ($FailedVCenters.Count -gt 0) {
+        $html += "<br><strong class='warn'>Failed vCenters:</strong> <span class='warn'>$(ConvertTo-HtmlSafe ($FailedVCenters -join ', '))</span>"
+    }
+    $html += "</div>"
+
+    # Per-vCenter summary
+    $html += "<h3>By vCenter</h3><table><tr><th>vCenter</th><th>Powered-On VMs</th><th>SQL VMs</th><th>No appInfo Data</th></tr>"
+    foreach ($s in $VcSummary) {
+        $html += "<tr><td>$(ConvertTo-HtmlSafe $s.vCenter)</td><td>$($s.PoweredOnVMs)</td><td>$($s.SqlVMs)</td><td>$($s.NoAppInfoData)</td></tr>"
+    }
+    $html += "</table>"
+
+    # By release
+    $html += "<h3>By SQL Server Release</h3><table><tr><th>Release</th><th>Count</th></tr>"
+    foreach ($g in $releaseGroups) {
+        $html += "<tr><td>$(ConvertTo-HtmlSafe $g.Name)</td><td>$($g.Count)</td></tr>"
+    }
+    $html += "</table>"
+
+    # Detail
+    $html += "<h3>Detail</h3><table><tr><th>vCenter</th><th>VM Name</th><th>Cluster</th><th>Guest OS</th><th>File Version</th><th>SQL Release</th></tr>"
+    foreach ($r in $Results) {
+        $html += "<tr>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.vCenter)</td>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.VMName)</td>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.Cluster)</td>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.GuestOS)</td>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.FileVersion)</td>"
+        $html += "<td>$(ConvertTo-HtmlSafe $r.SqlRelease)</td>"
+        $html += "</tr>"
+    }
+    $html += "</table>"
+
+    $html += "<p style='font-size:11px;color:#666;'>Source: VMware Tools guestinfo.appInfo. Only running sqlservr processes are listed; VMs with stopped SQL services or no appInfo data are not detected.</p>"
+    $html += "</body></html>"
+
+    $mailParams = @{
+        To          = $EmailTo
+        From        = $EmailFrom
+        Subject     = $EmailSubject
+        Body        = $html
+        BodyAsHtml  = $true
+        SmtpServer  = $SMTPServer
+        Port        = $SMTPPort
+        Attachments = $CsvPath
+        ErrorAction = 'Stop'
+    }
+    if ($UseSSL) { $mailParams['UseSsl'] = $true }
+
+    try {
+        Send-MailMessage @mailParams
+        Write-Host "`nEmail sent successfully to $($EmailTo -join ', ')" -ForegroundColor Green
+
+        Remove-Item -Path $CsvPath -Force -ErrorAction SilentlyContinue
+        Write-Host "CSV removed: $CsvPath" -ForegroundColor Green
+    }
+    catch {
+        Write-Warning "Failed to send email: $($_.Exception.Message)"
+        Write-Host "CSV retained at: $CsvPath" -ForegroundColor Yellow
+    }
+}
+else {
+    Write-Host "`nEmail disabled. CSV retained at: $CsvPath" -ForegroundColor Yellow
+}
