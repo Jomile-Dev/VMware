@@ -2031,7 +2031,7 @@ function Get-VMHostActiveTasks {
 
     $tasks = [System.Collections.Generic.List[object]]::new()
 
-    if (-not $View.RecentTask) {
+    if (-not $View.PSObject.Properties['RecentTask'] -or -not $View.RecentTask) {
         return $tasks
     }
 
@@ -2098,12 +2098,14 @@ function Get-HostStorageDevice {
     # the HBA and LUN-path collectors so each host is only queried once each.
     param([Parameter(Mandatory)]$HostObject)
 
-    $view = Get-View `
-        -Id $HostObject.Id `
-        -Property 'Config.StorageDevice' `
-        -ErrorAction Stop
+    # Full view on purpose: a partial (-Property) view of the same host can
+    # leave later Get-View calls in the session without properties such as
+    # TriggeredAlarmState.
+    $view = Get-View -Id $HostObject.Id -ErrorAction Stop
 
-    if (-not $view.Config -or -not $view.Config.StorageDevice) {
+    if (-not $view.PSObject.Properties['Config'] -or
+        -not $view.Config -or
+        -not $view.Config.StorageDevice) {
         return $null
     }
 
@@ -2439,6 +2441,12 @@ function Get-HostChecks {
     $checks = [System.Collections.Generic.List[object]]::new()
     $view = Get-View -Id $TargetHost.Id
 
+    # StrictMode-safe property read: $null when the property is not present.
+    $viewProperty = {
+        param($Object, $Name)
+        if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $Object.$Name } else { $null }
+    }
+
     # Optional-check tunables. Read the script-level values when present (serial
     # runs) and fall back to defaults otherwise: parallel worker runspaces do
     # not inherit them. -ErrorAction keeps this StrictMode-safe.
@@ -2471,7 +2479,7 @@ function Get-HostChecks {
         Detail = $connectionState
     })
 
-    $inMaintenance = [bool]$view.Runtime.InMaintenanceMode
+    $inMaintenance = [bool](& $viewProperty (& $viewProperty $view 'Runtime') 'InMaintenanceMode')
 
     $checks.Add([pscustomobject]@{
         Check  = 'Maintenance mode'
@@ -2490,12 +2498,14 @@ function Get-HostChecks {
         Detail = $TargetHost.PowerState
     })
 
-    $overallStatus = [string]$view.OverallStatus
+    $overallStatus = [string](& $viewProperty $view 'OverallStatus')
 
     $statusReasons = [System.Collections.Generic.List[string]]::new()
 
-    if ($view.TriggeredAlarmState) {
-        foreach ($alarmState in $view.TriggeredAlarmState) {
+    $triggeredAlarms = & $viewProperty $view 'TriggeredAlarmState'
+
+    if ($triggeredAlarms) {
+        foreach ($alarmState in @($triggeredAlarms)) {
             if ($null -eq $alarmState -or $alarmState.OverallStatus -eq 'green') {
                 continue
             }
@@ -2511,8 +2521,10 @@ function Get-HostChecks {
         }
     }
 
-    if ($view.ConfigIssue) {
-        foreach ($issue in $view.ConfigIssue) {
+    $configIssues = & $viewProperty $view 'ConfigIssue'
+
+    if ($configIssues) {
+        foreach ($issue in @($configIssues)) {
             if ($issue -and $issue.FullFormattedMessage) {
                 $statusReasons.Add("config issue: $($issue.FullFormattedMessage)")
             }
@@ -2522,7 +2534,7 @@ function Get-HostChecks {
     # Hardware health sensors are a common reason a host is yellow/red with no
     # alarm text (failed PSU, fan, memory, temperature, and so on). Surface any
     # non-green numeric sensor so the status carries its own explanation.
-    if ($view.Runtime -and
+    if ((& $viewProperty $view 'Runtime') -and
         $view.Runtime.HealthSystemRuntime -and
         $view.Runtime.HealthSystemRuntime.SystemHealthInfo) {
 
