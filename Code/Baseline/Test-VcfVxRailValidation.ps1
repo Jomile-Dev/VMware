@@ -2181,8 +2181,51 @@ function Get-DatastoreDetail {
     }
 }
 
+function Get-HbaInventory {
+    # Every storage adapter on the host with its type, from both PowerCLI
+    # (Get-VMHostHba) and the host view, so a "no FC HBA" result can show
+    # what the host actually reported.
+    param([Parameter(Mandatory)]$HostObject)
+
+    $seen = @{}
+
+    try {
+        foreach ($hba in @(Get-VMHostHba -VMHost $HostObject -ErrorAction Stop)) {
+            if ($hba -and -not $seen.ContainsKey([string]$hba.Device)) {
+                $seen[[string]$hba.Device] = "$($hba.Device) ($($hba.Type), $($hba.Status))"
+            }
+        }
+    }
+    catch {
+        $seen['Get-VMHostHba'] = "Get-VMHostHba failed: $($_.Exception.Message)"
+    }
+
+    try {
+        $storage = Get-HostStorageDevice -HostObject $HostObject
+
+        foreach ($hba in @(if ($storage) { $storage.HostBusAdapter })) {
+            if ($hba -and -not $seen.ContainsKey([string]$hba.Device)) {
+                $seen[[string]$hba.Device] = "$($hba.Device) ($($hba.GetType().Name), $($hba.Status))"
+            }
+        }
+    }
+    catch {
+        $seen['HostView'] = "Host storage view failed: $($_.Exception.Message)"
+    }
+
+    return @($seen.Keys | Sort-Object | ForEach-Object { $seen[$_] })
+}
+
 function Get-FcHbaDetail {
+    # FC HBAs from Get-VMHostHba -Type FibreChannel, plus any FC adapter in
+    # the host view that it did not return. Two sources so a PowerCLI or API
+    # version difference in how the adapter is typed does not hide HBAs.
     param([Parameter(Mandatory)]$Hosts)
+
+    $readValue = {
+        param($Object, $Name)
+        if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) { $Object.$Name } else { $null }
+    }
 
     foreach ($hostObject in $Hosts) {
         if (-not (Test-HostQueryable -HostObject $hostObject)) {
@@ -2190,23 +2233,54 @@ function Get-FcHbaDetail {
             continue
         }
 
-        $storage = Get-HostStorageDevice -HostObject $hostObject
+        $adapters = @{}
 
-        if (-not $storage) {
-            continue
+        try {
+            foreach ($hba in @(Get-VMHostHba -VMHost $hostObject -Type FibreChannel -ErrorAction Stop)) {
+                if (-not $hba) {
+                    continue
+                }
+
+                # Prefer the API object behind the PowerCLI one so both
+                # sources give the same fields.
+                $source = & $readValue $hba 'ExtensionData'
+                if (-not $source) { $source = $hba }
+
+                $adapters[[string]$hba.Device] = $source
+            }
+        }
+        catch {
+            Write-Warning ("Get-VMHostHba failed for {0}: {1}" -f $hostObject.Name, $_.Exception.Message)
         }
 
-        foreach ($hba in (@($storage.HostBusAdapter) | Where-Object { $_ -and $_.GetType().Name -match 'FibreChannelHba' } | Sort-Object Device)) {
+        try {
+            $storage = Get-HostStorageDevice -HostObject $hostObject
+
+            foreach ($hba in @(if ($storage) { $storage.HostBusAdapter })) {
+                if ($hba -and
+                    $hba.GetType().Name -match 'FibreChannel' -and
+                    -not $adapters.ContainsKey([string]$hba.Device)) {
+                    $adapters[[string]$hba.Device] = $hba
+                }
+            }
+        }
+        catch {
+            Write-Warning ("Host storage view failed for {0}: {1}" -f $hostObject.Name, $_.Exception.Message)
+        }
+
+        foreach ($device in ($adapters.Keys | Sort-Object)) {
+            $hba = $adapters[$device]
+
             [pscustomobject]@{
                 Host     = $hostObject.Name
-                Device   = $hba.Device
-                Model    = $hba.Model
-                Driver   = $hba.Driver
-                Status   = [string]$hba.Status
-                Speed    = [string]$hba.Speed
-                PortType = [string]$hba.PortType
-                PortWWN  = ConvertTo-WwnString $hba.PortWorldWideName
-                NodeWWN  = ConvertTo-WwnString $hba.NodeWorldWideName
+                Device   = $device
+                Model    = [string](& $readValue $hba 'Model')
+                Driver   = [string](& $readValue $hba 'Driver')
+                Status   = [string](& $readValue $hba 'Status')
+                Speed    = [string](& $readValue $hba 'Speed')
+                PortType = [string](& $readValue $hba 'PortType')
+                PortWWN  = ConvertTo-WwnString (& $readValue $hba 'PortWorldWideName')
+                NodeWWN  = ConvertTo-WwnString (& $readValue $hba 'NodeWorldWideName')
             }
         }
     }
@@ -2781,10 +2855,13 @@ function Get-HostChecks {
     $fcHbas = @(Get-FcHbaDetail -Hosts @($TargetHost))
 
     if ($fcHbas.Count -eq 0) {
+        $hbaInventory = @(Get-HbaInventory -HostObject $TargetHost)
+
         $checks.Add([pscustomobject]@{
             Check  = 'FC HBA'
             Result = 'INFO'
-            Detail = 'No Fibre Channel HBA found on this host.'
+            Detail = 'No Fibre Channel HBA found on this host. Adapters reported: ' +
+                $(if ($hbaInventory.Count -gt 0) { $hbaInventory -join '; ' } else { 'none' })
         })
     }
 
@@ -3209,6 +3286,7 @@ function Invoke-HostValidationParallel {
         'ConvertTo-WwnString'
         'Get-HostStorageDevice'
         'Get-DatastoreDetail'
+        'Get-HbaInventory'
         'Get-FcHbaDetail'
         'Get-FcLunPathDetail'
         'Test-DatastorePeerConsistency'
