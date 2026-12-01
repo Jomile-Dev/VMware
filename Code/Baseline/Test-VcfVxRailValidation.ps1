@@ -3935,17 +3935,36 @@ function Invoke-EnvironmentValidation {
                 'READY'
             }
 
+        # Per-host status and absolute report path, for the run-summary page.
+        $hostLinks = @(
+            foreach ($rollup in $hostRollups) {
+                [pscustomobject]@{
+                    Host       = [string]$rollup.Host
+                    Overall    = [string]$rollup.Overall
+                    ReportPath = if ($rollup.ReportRelative) {
+                        Join-Path $run.RunRoot ($rollup.ReportRelative -replace '/', '\')
+                    }
+                    else {
+                        $null
+                    }
+                }
+            }
+        )
+
         return [pscustomobject]@{
             Environment = $EnvironmentKey
+            DisplayName = $environment.DisplayName
             VCenter     = $vCenterName
             Cluster     = $clusterName
             Mode        = $Mode
             Result      = 'COMPLETED'
             Readiness   = $clusterReadiness
             HostCount   = @($targetHosts).Count
+            Hosts       = (@($hostRollups | ForEach-Object { [string]$_.Host }) -join ', ')
             Detail      = $null
             Output      = $run.RunRoot
             IndexPath   = (Join-Path $run.RunRoot 'Index.html')
+            HostLinks   = $hostLinks
         }
     }
     catch {
@@ -3992,15 +4011,18 @@ function Invoke-EnvironmentValidation {
 
         return [pscustomobject]@{
             Environment = $EnvironmentKey
+            DisplayName = if ($environment) { $environment.DisplayName } else { $EnvironmentKey }
             VCenter     = $vCenterName
             Cluster     = $clusterName
             Mode        = $Mode
             Result      = 'FAILED'
             Readiness   = 'FAILED'
             HostCount   = 0
+            Hosts       = if ($selectedHost) { [string]$selectedHost.Name } else { '' }
             Detail      = ("[$stageText] $message $position").Trim()
             Output      = $null
             IndexPath   = $null
+            HostLinks   = @()
         }
     }
     finally {
@@ -4038,14 +4060,54 @@ function Write-MasterIndexHtml {
             default               { 'warn' }
         }
 
-        $clusterCell   = [System.Net.WebUtility]::HtmlEncode([string]$result.Cluster)
+        $displayName = if ($result.PSObject.Properties['DisplayName'] -and $result.DisplayName) { [string]$result.DisplayName } else { '' }
+
+        $clusterCell = [System.Net.WebUtility]::HtmlEncode([string]$result.Cluster)
+        if ($displayName) {
+            $clusterCell = "<b>$([System.Net.WebUtility]::HtmlEncode($displayName))</b><br>$clusterCell"
+        }
+
         $vcenterCell   = [System.Net.WebUtility]::HtmlEncode([string]$result.VCenter)
         $readinessCell = [System.Net.WebUtility]::HtmlEncode($readiness)
-        $hostsCell     = [System.Net.WebUtility]::HtmlEncode([string]$result.HostCount)
+
+        # Each host by name, coloured by its result and linked to its report.
+        $hostLinks = @(if ($result.PSObject.Properties['HostLinks']) { $result.HostLinks })
+
+        $hostsCell = if ($hostLinks.Count -gt 0) {
+            (
+                $hostLinks | ForEach-Object {
+                    # Capture first: switch rebinds $_ inside its clauses.
+                    $link = $_
+
+                    $hostClass = switch ([string]$link.Overall) {
+                        'READY'               { 'pass' }
+                        'READY WITH WARNINGS' { 'warn' }
+                        default               { 'fail' }
+                    }
+
+                    $hostName = [System.Net.WebUtility]::HtmlEncode([string]$link.Host)
+                    $hostState = [System.Net.WebUtility]::HtmlEncode([string]$link.Overall)
+
+                    if ($link.ReportPath) {
+                        $hostUrl = 'file:///' + ($link.ReportPath -replace '\\', '/')
+                        "<div class=`"host $hostClass`"><a href=`"$hostUrl`">$hostName</a> - $hostState</div>"
+                    }
+                    else {
+                        "<div class=`"host $hostClass`">$hostName - $hostState</div>"
+                    }
+                }
+            ) -join ''
+        }
+        elseif ($result.PSObject.Properties['Hosts'] -and $result.Hosts) {
+            [System.Net.WebUtility]::HtmlEncode([string]$result.Hosts)
+        }
+        else {
+            [System.Net.WebUtility]::HtmlEncode([string]$result.HostCount)
+        }
 
         $reportCell = if ($result.PSObject.Properties['IndexPath'] -and $result.IndexPath) {
             $url = 'file:///' + ($result.IndexPath -replace '\\', '/')
-            "<a href=`"$url`">Open report</a>"
+            "<a href=`"$url`">Open cluster summary</a>"
         }
         else {
             [System.Net.WebUtility]::HtmlEncode([string]$result.Detail)
@@ -4059,12 +4121,20 @@ function Write-MasterIndexHtml {
     $modeEncoded = [System.Net.WebUtility]::HtmlEncode($Mode)
     $clusterTotal = @($Results).Count
 
+    $scopeText = (
+        @($Results) | ForEach-Object {
+            $name = if ($_.PSObject.Properties['DisplayName'] -and $_.DisplayName) { "$($_.DisplayName) ($($_.Cluster))" } else { [string]$_.Cluster }
+            if ($Mode -eq 'ValidateHostMove' -and $_.PSObject.Properties['Hosts'] -and $_.Hosts) { "$name - host $($_.Hosts)" } else { $name }
+        }
+    ) -join '; '
+    $scopeEncoded = 'Scope: ' + [System.Net.WebUtility]::HtmlEncode($scopeText)
+
     $html = @"
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>Validation run - $modeEncoded</title>
+<title>$modeEncoded - $([System.Net.WebUtility]::HtmlEncode($scopeText))</title>
 <style>
 body { font-family: Segoe UI, Arial, sans-serif; margin: 24px; color: #1f2933; }
 h1 { font-size: 1.5em; margin-bottom: 4px; }
@@ -4076,13 +4146,15 @@ th { background: #f0f4f8; }
 .warn { background: #fff8e1; }
 .fail { background: #ffebee; }
 a { color: #1565c0; }
+.host { padding: 2px 6px; margin: 2px 0; border-radius: 3px; }
 </style>
 </head>
 <body>
 <h1>Validation run - $modeEncoded</h1>
+<div class="summary">$scopeEncoded</div>
 <div class="summary">Generated: $generated &nbsp;|&nbsp; Clusters: $clusterTotal</div>
 <table>
-<tr><th>Cluster</th><th>vCenter</th><th>Result</th><th>Hosts</th><th>Report</th></tr>
+<tr><th>Cluster</th><th>vCenter</th><th>Result</th><th>Hosts (click for host report)</th><th>Cluster report</th></tr>
 $($rows -join "`n")
 </table>
 </body>
@@ -4148,15 +4220,41 @@ foreach ($key in $selectedEnvironmentKeys) {
 }
 
 Write-Section 'Overall results'
-$results | Format-Table -AutoSize -Property Cluster, VCenter, Readiness, HostCount
+$results | Format-Table -AutoSize -Property DisplayName, Cluster, Readiness, HostCount, Hosts
 
 $sessionStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$summaryFolder = Join-Path $OutputRoot (Join-Path 'Run-Summaries' "$mode-$sessionStamp")
+
+# Name the summary folder after what was run, so it is clear which is which:
+#   <Mode>-<timestamp>-<clusters>[-<host>]
+#   e.g. ValidateHostMove-20261201-142304-w03-esx07, SanityCheck-...-All
+$scopeLabel = if (@($selectedEnvironmentKeys).Count -eq $EnvironmentMap.Count -and $EnvironmentMap.Count -gt 1) {
+    'All'
+}
+else {
+    @($selectedEnvironmentKeys) -join '-'
+}
+
+if ($mode -eq 'ValidateHostMove') {
+    $shortHosts = @(
+        $results |
+            ForEach-Object { if ($_.PSObject.Properties['Hosts'] -and $_.Hosts) { $_.Hosts -split ',\s*' } } |
+            Where-Object { $_ } |
+            ForEach-Object { ($_ -split '\.')[0] }
+    )
+
+    if ($shortHosts.Count -gt 0) {
+        $scopeLabel = "$scopeLabel-$($shortHosts -join '-')"
+    }
+}
+
+$summaryFolderName = ConvertTo-SafeFileName "$mode-$sessionStamp-$scopeLabel"
+$summaryFolder = Join-Path $OutputRoot (Join-Path 'Run-Summaries' $summaryFolderName)
 New-Item -ItemType Directory -Path $summaryFolder -Force | Out-Null
 
 $summaryFile = Join-Path $summaryFolder 'Validation-Summary.csv'
 
 $results |
+    Select-Object -Property * -ExcludeProperty HostLinks |
     Export-Csv `
         -Path $summaryFile `
         -NoTypeInformation `
