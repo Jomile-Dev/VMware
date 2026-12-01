@@ -2788,15 +2788,44 @@ function Get-HostChecks {
         })
     }
 
+    $fcLuns = @(Get-FcLunPathDetail -Hosts @($TargetHost))
+
+    # HBAs that carry at least one LUN path. Some HBAs are left offline on
+    # purpose; an offline HBA with no LUN paths is treated as unused (INFO),
+    # the same way a down NIC that is not a VDS uplink is. An offline HBA that
+    # still has (dead) paths was in use, so that is a FAIL. An HBA that was
+    # online in the baseline and is offline now is caught by the baseline
+    # comparison (FC-HBAs.csv Status).
+    $hbasWithPaths = @(
+        $fcLuns |
+            ForEach-Object { $_.Adapters -split ',' } |
+            Where-Object { $_ } |
+            Sort-Object -Unique
+    )
+
     foreach ($hba in $fcHbas) {
+        $hbaInUse = $hbasWithPaths -contains $hba.Device
+
+        $hbaResult = if ($hba.Status -eq 'online') {
+            'PASS'
+        }
+        elseif ($hbaInUse) {
+            'FAIL'
+        }
+        else {
+            'INFO'
+        }
+
+        $hbaUsage = if ($hbaInUse) { 'in use' } else { 'no LUN paths' }
+
         $checks.Add([pscustomobject]@{
             Check  = "FC HBA $($hba.Device)"
-            Result = if ($hba.Status -eq 'online') { 'PASS' } else { 'FAIL' }
-            Detail = "Status=$($hba.Status); Speed=$($hba.Speed); PortWWN=$($hba.PortWWN); Model=$($hba.Model)"
+            Result = $hbaResult
+            Detail = "Status=$($hba.Status); Usage=$hbaUsage; Speed=$($hba.Speed); PortWWN=$($hba.PortWWN); Model=$($hba.Model)"
         })
     }
 
-    $fcLuns = @(Get-FcLunPathDetail -Hosts @($TargetHost))
+    $onlineHbaCount = @($fcHbas | Where-Object { $_.Status -eq 'online' }).Count
 
     if ($fcLuns.Count -gt 0) {
         # LUN -> datastore name, so a path problem says which datastore it hits.
@@ -2830,7 +2859,7 @@ function Get-HostChecks {
                 if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
             }
 
-            if (@($lun.Adapters -split ',').Count -lt 2 -and $fcHbas.Count -ge 2) {
+            if (@($lun.Adapters -split ',').Count -lt 2 -and $onlineHbaCount -ge 2) {
                 $reasons.Add("all paths on one HBA ($($lun.Adapters))")
                 if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
             }
@@ -2883,7 +2912,7 @@ function Get-HostChecks {
             })
         }
     }
-    elseif ($fcHbas.Count -gt 0) {
+    elseif ($onlineHbaCount -gt 0) {
         $checks.Add([pscustomobject]@{
             Check  = 'FC LUN paths'
             Result = 'WARN'
