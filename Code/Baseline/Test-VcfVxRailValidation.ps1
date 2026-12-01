@@ -2327,9 +2327,10 @@ function Get-FcLunPathDetail {
             Write-Warning ("Host storage view failed for {0}: {1}" -f $hostObject.Name, $_.Exception.Message)
         }
 
-        $lunByKey  = @{}
-        $lunByName = @{}
-        $hbaByKey  = @{}
+        $lunByKey       = @{}
+        $lunByName      = @{}
+        $hbaByKey       = @{}
+        $lunNumberByKey = @{}
 
         if ($storage) {
             foreach ($scsiLun in @(& $readValue $storage 'ScsiLun')) {
@@ -2342,6 +2343,35 @@ function Get-FcLunPathDetail {
             foreach ($hba in @(& $readValue $storage 'HostBusAdapter')) {
                 if ($hba) {
                     $hbaByKey[[string]$hba.Key] = [string]$hba.Device
+                }
+            }
+
+            # LUN number(s) per device from the SCSI topology (adapter ->
+            # target -> LUN). Normally the same number on every path.
+            $topology = & $readValue $storage 'ScsiTopology'
+
+            foreach ($topologyAdapter in @(& $readValue $topology 'Adapter')) {
+                foreach ($target in @(& $readValue $topologyAdapter 'Target')) {
+                    foreach ($topologyLun in @(& $readValue $target 'Lun')) {
+                        if (-not $topologyLun) {
+                            continue
+                        }
+
+                        $lunKey = [string](& $readValue $topologyLun 'ScsiLun')
+                        $lunNo  = [string](& $readValue $topologyLun 'Lun')
+
+                        if (-not $lunKey -or $lunNo -eq '') {
+                            continue
+                        }
+
+                        if (-not $lunNumberByKey.ContainsKey($lunKey)) {
+                            $lunNumberByKey[$lunKey] = [System.Collections.Generic.List[string]]::new()
+                        }
+
+                        if (-not $lunNumberByKey[$lunKey].Contains($lunNo)) {
+                            $lunNumberByKey[$lunKey].Add($lunNo)
+                        }
+                    }
                 }
             }
         }
@@ -2394,9 +2424,17 @@ function Get-FcLunPathDetail {
                     Sort-Object
             ) -join '; '
 
+            $lunNumber = if ($lunNumberByKey.ContainsKey([string]$multipathLun.Lun)) {
+                ($lunNumberByKey[[string]$multipathLun.Lun] | Sort-Object { [int]$_ }) -join ','
+            }
+            else {
+                $null
+            }
+
             $rows.Add([pscustomobject]@{
                 Host          = $hostObject.Name
                 CanonicalName = if ($scsiLun) { [string]$scsiLun.CanonicalName } else { [string]$multipathLun.Id }
+                LunNumber     = $lunNumber
                 Vendor        = if ($scsiLun) { ([string](& $readValue $scsiLun 'Vendor')).Trim() } else { $null }
                 Model         = if ($scsiLun) { ([string](& $readValue $scsiLun 'Model')).Trim() } else { $null }
                 PathPolicy    = [string](& $readValue $policy 'Policy')
@@ -2445,6 +2483,12 @@ function Get-FcLunPathDetail {
                     $rows.Add([pscustomobject]@{
                         Host          = $hostObject.Name
                         CanonicalName = $group.Name
+                        LunNumber     = (
+                            $groupPaths |
+                                ForEach-Object { [string](& $readValue $_ 'LUN') } |
+                                Where-Object { $_ -ne '' } |
+                                Sort-Object -Unique
+                        ) -join ','
                         Vendor        = if ($scsiLun) { ([string](& $readValue $scsiLun 'Vendor')).Trim() } else { $null }
                         Model         = if ($scsiLun) { ([string](& $readValue $scsiLun 'Model')).Trim() } else { $null }
                         PathPolicy    = if ($policyByDevice.ContainsKey($group.Name)) { $policyByDevice[$group.Name] } else { $null }
@@ -3170,7 +3214,7 @@ function Get-HostChecks {
             $dsName = if ($datastoreByLun.ContainsKey($lun.CanonicalName)) { $datastoreByLun[$lun.CanonicalName] } else { 'no datastore' }
 
             $checks.Add([pscustomobject]@{
-                Check  = "FC LUN $($lun.CanonicalName)"
+                Check  = if ($lun.LunNumber) { "FC LUN $($lun.LunNumber) ($($lun.CanonicalName))" } else { "FC LUN $($lun.CanonicalName)" }
                 Result = $bad.Result
                 Detail = (
                     "$($bad.Reasons). Datastore=$dsName; Total=$($lun.TotalPaths); " +
@@ -3364,7 +3408,7 @@ function Invoke-HostValidation {
             -BaselineFile (& $baseFile 'FC-LUN-Paths.csv') `
             -CurrentFile (Join-Path $hostFolder 'FC-LUN-Paths.csv') `
             -KeyProperty 'CanonicalName' `
-            -Columns @('Vendor', 'Model', 'PathPolicy', 'TotalPaths', 'ActivePaths', 'StandbyPaths', 'DeadPaths', 'DisabledPaths', 'Adapters', 'Paths') `
+            -Columns @('LunNumber', 'Vendor', 'Model', 'PathPolicy', 'TotalPaths', 'ActivePaths', 'StandbyPaths', 'DeadPaths', 'DisabledPaths', 'Adapters', 'Paths') `
             -LookupName 'Datastore' `
             -Lookup $lunDatastores
     ) -join "`n"
