@@ -1409,6 +1409,18 @@ function Get-VsanCapacitySafe {
     }
 }
 
+function Get-RowValue {
+    # StrictMode-safe column read for a CSV row: '' when the column is absent
+    # (for example a baseline taken with an older version of this script).
+    param($Row, [string]$Name)
+
+    if ($null -eq $Row -or -not $Row.PSObject.Properties[$Name]) {
+        return ''
+    }
+
+    return [string]$Row.$Name
+}
+
 function Import-CsvSafe {
     # Import-Csv that treats an empty file (nothing found at collection time)
     # as zero rows instead of erroring on a missing header.
@@ -1462,13 +1474,13 @@ function Compare-CsvFile {
             Where-Object {
                 $candidate = $_
                 -not ($KeyProperties |
-                    Where-Object { $candidate.$_ -ne $item.$_ })
+                    Where-Object { (Get-RowValue $candidate $_) -ne (Get-RowValue $item $_) })
             } |
             Select-Object -First 1
 
         $key = (
             $KeyProperties |
-            ForEach-Object { "$_=$($item.$_)" }
+            ForEach-Object { "$_=$(Get-RowValue $item $_)" }
         ) -join '; '
 
         if (-not $match) {
@@ -1483,12 +1495,15 @@ function Compare-CsvFile {
         }
 
         foreach ($property in $CompareProperties) {
-            if ($match.$property -ne $item.$property) {
+            $expectedValue = Get-RowValue $match $property
+            $actualValue   = Get-RowValue $item $property
+
+            if ($expectedValue -ne $actualValue) {
                 $results.Add([pscustomobject]@{
                     Result     = 'FAIL'
                     Object     = $property
                     Key        = $key
-                    Difference = "Expected='$($match.$property)' Actual='$($item.$property)'"
+                    Difference = "Expected='$expectedValue' Actual='$actualValue'"
                 })
             }
         }
@@ -1500,14 +1515,14 @@ function Compare-CsvFile {
                 Where-Object {
                     $candidate = $_
                     -not ($KeyProperties |
-                        Where-Object { $candidate.$_ -ne $item.$_ })
+                        Where-Object { (Get-RowValue $candidate $_) -ne (Get-RowValue $item $_) })
                 } |
                 Select-Object -First 1
 
             if (-not $match) {
                 $key = (
                     $KeyProperties |
-                    ForEach-Object { "$_=$($item.$_)" }
+                    ForEach-Object { "$_=$(Get-RowValue $item $_)" }
                 ) -join '; '
 
                 $results.Add([pscustomobject]@{
@@ -1545,17 +1560,15 @@ function Get-LunDatastoreMap {
         }
 
         foreach ($row in @(Import-CsvSafe -Path $file)) {
-            if (-not $row.PSObject.Properties['Backing'] -or -not $row.Backing) {
+            $backing = Get-RowValue $row 'Backing'
+
+            if (-not $backing -or (Get-RowValue $row 'Type') -ne 'VMFS') {
                 continue
             }
 
-            if ($row.PSObject.Properties['Type'] -and $row.Type -ne 'VMFS') {
-                continue
-            }
-
-            foreach ($disk in ($row.Backing -split ',')) {
+            foreach ($disk in ($backing -split ',')) {
                 if ($disk -and -not $map.ContainsKey($disk)) {
-                    $map[$disk] = $row.Name
+                    $map[$disk] = Get-RowValue $row 'Name'
                 }
             }
         }
@@ -1579,22 +1592,20 @@ function ConvertTo-StorageCompareHtml {
     )
 
     $hasBaseline = [bool]($BaselineFile -and (Test-Path $BaselineFile))
-    $current  = if (Test-Path $CurrentFile) { @(Import-CsvSafe -Path $CurrentFile) } else { @() }
-    $baseline = if ($hasBaseline) { @(Import-CsvSafe -Path $BaselineFile) } else { @() }
+    # @( if ... ) keeps these as arrays: an if-statement that returns zero or
+    # one row would otherwise give $null or a single object with no .Count.
+    $current  = @(if (Test-Path $CurrentFile) { Import-CsvSafe -Path $CurrentFile })
+    $baseline = @(if ($hasBaseline) { Import-CsvSafe -Path $BaselineFile })
 
     $baseByKey = @{}
-    foreach ($row in $baseline) { $baseByKey[[string]$row.$KeyProperty] = $row }
+    foreach ($row in $baseline) { $baseByKey[(Get-RowValue $row $KeyProperty)] = $row }
 
     $curByKey = @{}
-    foreach ($row in $current) { $curByKey[[string]$row.$KeyProperty] = $row }
+    foreach ($row in $current) { $curByKey[(Get-RowValue $row $KeyProperty)] = $row }
 
     $keys = @(@($baseByKey.Keys) + @($curByKey.Keys) | Sort-Object -Unique)
 
-    $getValue = {
-        param($Row, $Name)
-        if ($null -eq $Row -or -not $Row.PSObject.Properties[$Name]) { return '' }
-        return [string]$Row.$Name
-    }
+    $getValue = { param($Row, $Name) Get-RowValue $Row $Name }
 
     $useLookup = [bool]($LookupName -and $Lookup)
 
@@ -3173,6 +3184,7 @@ function Invoke-HostValidationParallel {
         'Get-FcLunPathDetail'
         'Test-DatastorePeerConsistency'
         'Get-VMHostStorageEventsSafe'
+        'Get-RowValue'
         'Import-CsvSafe'
         'Compare-CsvFile'
         'Get-LunDatastoreMap'
