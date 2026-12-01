@@ -2382,6 +2382,18 @@ function Get-FcLunPathDetail {
 
             $policy = & $readValue $multipathLun 'Policy'
 
+            # Each path as "HBA -> array target port WWN (state)".
+            $pathList = (
+                $fcPaths |
+                    ForEach-Object {
+                        $pathHba = if ($hbaByKey.ContainsKey([string]$_.Adapter)) { $hbaByKey[[string]$_.Adapter] } else { [string]$_.Adapter }
+                        $targetWwn = ConvertTo-WwnString (& $readValue $_.Transport 'PortWorldWideName')
+                        if (-not $targetWwn) { $targetWwn = 'unknown target' }
+                        "$pathHba -> $targetWwn ($($_.State))"
+                    } |
+                    Sort-Object
+            ) -join '; '
+
             $rows.Add([pscustomobject]@{
                 Host          = $hostObject.Name
                 CanonicalName = if ($scsiLun) { [string]$scsiLun.CanonicalName } else { [string]$multipathLun.Id }
@@ -2394,6 +2406,7 @@ function Get-FcLunPathDetail {
                 DeadPaths     = @($fcPaths | Where-Object { $_.State -eq 'dead' }).Count
                 DisabledPaths = @($fcPaths | Where-Object { $_.State -eq 'disabled' }).Count
                 Adapters      = $adapters
+                Paths         = $pathList
             })
         }
 
@@ -2445,6 +2458,17 @@ function Get-FcLunPathDetail {
                                 ForEach-Object { [string](& $readValue $_ 'Adapter') } |
                                 Sort-Object -Unique
                         ) -join ','
+                        Paths         = (
+                            $groupPaths |
+                                ForEach-Object {
+                                    $runtime = [string](& $readValue $_ 'RuntimeName')
+                                    $target  = [string](& $readValue $_ 'TargetIdentifier')
+                                    if (-not $runtime) { $runtime = [string](& $readValue $_ 'Adapter') }
+                                    if (-not $target)  { $target = 'unknown target' }
+                                    "$runtime -> $target ($([string](& $readValue $_ 'State')))"
+                                } |
+                                Sort-Object
+                        ) -join '; '
                     })
                 }
             }
@@ -3099,7 +3123,11 @@ function Get-HostChecks {
                 if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
             }
 
-            if (@($lun.Adapters -split ',').Count -lt 2 -and $onlineHbaCount -ge 2) {
+            if ($lun.TotalPaths -eq 1) {
+                $reasons.Add('single path, no redundancy')
+                if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
+            }
+            elseif (@($lun.Adapters -split ',').Count -lt 2 -and $onlineHbaCount -ge 2) {
                 $reasons.Add("all paths on one HBA ($($lun.Adapters))")
                 if ($lunResult -ne 'FAIL') { $lunResult = 'WARN' }
             }
@@ -3147,7 +3175,7 @@ function Get-HostChecks {
                 Detail = (
                     "$($bad.Reasons). Datastore=$dsName; Total=$($lun.TotalPaths); " +
                     "Active=$($lun.ActivePaths); Standby=$($lun.StandbyPaths); Dead=$($lun.DeadPaths); " +
-                    "HBAs=$($lun.Adapters); Policy=$($lun.PathPolicy)"
+                    "HBAs=$($lun.Adapters); Policy=$($lun.PathPolicy); Paths: $($lun.Paths)"
                 )
             })
         }
@@ -3336,7 +3364,7 @@ function Invoke-HostValidation {
             -BaselineFile (& $baseFile 'FC-LUN-Paths.csv') `
             -CurrentFile (Join-Path $hostFolder 'FC-LUN-Paths.csv') `
             -KeyProperty 'CanonicalName' `
-            -Columns @('Vendor', 'Model', 'PathPolicy', 'TotalPaths', 'ActivePaths', 'StandbyPaths', 'DeadPaths', 'DisabledPaths', 'Adapters') `
+            -Columns @('Vendor', 'Model', 'PathPolicy', 'TotalPaths', 'ActivePaths', 'StandbyPaths', 'DeadPaths', 'DisabledPaths', 'Adapters', 'Paths') `
             -LookupName 'Datastore' `
             -Lookup $lunDatastores
     ) -join "`n"
