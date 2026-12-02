@@ -101,7 +101,7 @@ Per cluster:
 - distributed port groups
 - recent warning and error events
 - vSAN health
-- vSAN resynchronisation state
+- vSAN resynchronisation state (PowerCLI first, then `esxcli vsan debug resync summary get` on one host if the cmdlet fails)
 
 Per host:
 
@@ -117,11 +117,11 @@ Per host:
 - datastores (vSAN, VMFS, NFS): mount and access state, backing LUN or export
 - datastore count, and shared datastores compared with the other hosts in the cluster
 - Fibre Channel HBAs: status, speed, WWNs
-- Fibre Channel LUN paths: path policy, total, active, standby and dead paths, HBAs used
+- Fibre Channel LUN paths: LUN number, path policy, total, active, standby and dead paths, HBAs used, and each path (HBA -> array target port, state)
 - APD, PDL, lost-path and lost-redundancy storage events
 - baseline differences
 - readiness checks
-- HTML summary report
+- HTML report per host, including before/after **Storage adapters** and **Storage devices** tables
 
 ## Output structure
 
@@ -155,13 +155,25 @@ Run-summary folders are named after what was run, for example `SanityCheck-<time
 
 ## Baseline path
 
-Relocated-host and post-migration validation require the complete baseline folder for the relevant vCenter and cluster.
+Relocated-host and post-migration validation require the complete baseline folder for the relevant vCenter and cluster: the **timestamp folder** that contains `Hosts\`.
 
 Example:
 
 ```text
 C:\VCF-Validation\Baselines\test-w02-vc.test.test\abc21-w02-cl01\20260717-140000
 ```
+
+Do not use:
+
+- a `Run-Summaries` folder (no `Hosts\` folder, so every comparison reports `Baseline file was not found`)
+- the `Baselines`, vCenter or cluster folder above the timestamp folder
+- another cluster's baseline
+
+A baseline taken for **All** clusters still writes one timestamp folder per cluster, and each cluster has its own timestamp. Use the folder for the cluster being validated. The `Output` column of that run's `Run-Summaries\...\Validation-Summary.csv` lists every cluster's baseline path.
+
+**Post-migration with All selected** asks for a baseline once per cluster, as each cluster starts. Stay at the console and paste the matching cluster's folder at each prompt.
+
+The script only checks that the path exists. It does not check that the folder belongs to the right cluster.
 
 ## SAN (Fibre Channel) checks
 
@@ -185,6 +197,37 @@ Baseline comparison (relocated-host and post-migration modes) FAILs when a datas
 Baselines taken before this version have no SAN files, so the SAN comparison reports `Baseline file was not found`. Take a new baseline before the server move.
 
 Rescan storage on a moved host before validating it, so path counts are current.
+
+The **Storage devices** table shows `(no VMFS datastore)` for LUNs that hold no VMFS datastore (vCenter shows these as **Not Consumed**), usually RDMs or unused LUNs.
+
+On Emulex `lpfc` HBAs, extra vmhbas that share a WWN with another vmhba are usually the NVMe-over-FC function of the same port; they show `Usage=no LUN paths` for SCSI LUNs.
+
+## Tunables
+
+Edit these near the top of the script, in the **OPTIONAL CHECK TUNABLES** block.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `$JumboFrameSize` | `8972` | Payload for the don't-fragment jumbo vmkping (9000 MTU - 28). |
+| `$CertExpiryWarnDays` | `60` | WARN when the ESXi host certificate expires within this many days. |
+| `$VsanN1SafetyFactor` | `1.25` | vSAN free space must exceed one host's raw share x this factor. Use `2.5` for an N-2 estimate (2 hosts x 1.25). |
+| `$ExpectedFcPathsPerLun` | `0` | Expected FC paths per LUN. `0` turns the fixed check off; the baseline comparison still flags changes. |
+| `$StorageEventHours` | `24` | How far back to look for APD / PDL / lost-redundancy events. |
+| `$HostOnlyDatastorePattern` | `'service-datastore'` | Regex for per-host datastores (VxRail service datastore) left out of the peer comparison. `''` includes everything. |
+
+### vSAN N-1 headroom estimate
+
+`one host's share = vSAN raw capacity / hosts in cluster`, and free space must be at least `share x $VsanN1SafetyFactor`. Capacity, free space and host count are read live from vCenter on every run. The result is INFO or WARN, never FAIL.
+
+It is an estimate: it ignores dedupe/compression, storage policy, component layout and the vSAN reserves, and it counts hosts in maintenance mode. For a real answer, use vSAN's **Data Migration Pre-check** for the host. vSAN's own N-1 reservation is **Host Rebuild Reserve** (Cluster > Configure > vSAN > Services > Reservations and Alerts), which covers a single host only.
+
+## Results and errors
+
+- **Maintenance mode** is not a failure. `vCenter connection` passes for `Connected` and `Maintenance`, and a separate `Maintenance mode` INFO row reminds you to exit it.
+- **Could not read** something (vSAN resync, a vmkping that could not be run) is reported as **WARN** with the reason and what to check by hand. **FAIL** is kept for real problems: a lost path, a missing datastore, packet loss, a baseline difference.
+- **A script error on one host** marks that host `NOT READY`, prints the error with the function and line number, and carries on with the next host. The cluster summary shows the error against that host.
+- **A cluster-level failure** (vCenter connection, cluster not found) prints a `VALIDATION FAILED` block with the stage, message and position, shows the cluster as `FAILED` in the run summary, and carries on with the next cluster.
+- Evidence that could not be collected (LLDP/CDP, VDS uplinks, port groups, events, resync CSV) prints a yellow warning; the checks still run.
 
 ## Important limitations
 
