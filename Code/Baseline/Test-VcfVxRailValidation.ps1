@@ -422,8 +422,16 @@ function Get-PhysicalNicNeighbor {
             continue
         }
 
-        $networkSystem = Get-View -Id $hostObject.ExtensionData.ConfigManager.NetworkSystem
-        $hints = @($networkSystem.QueryNetworkHint($null))
+        $hints = @()
+
+        try {
+            $networkSystem = Get-View -Id $hostObject.ExtensionData.ConfigManager.NetworkSystem -ErrorAction Stop
+            $hints = @($networkSystem.QueryNetworkHint($null) | Where-Object { $_ })
+        }
+        catch {
+            # Neighbour data is evidence only; carry on with NONE_DETECTED.
+            Write-Warning ("LLDP/CDP query failed for {0}: {1}" -f $hostObject.Name, $_.Exception.Message)
+        }
 
         foreach ($nic in (Get-VMHostNetworkAdapter -VMHost $hostObject -Physical | Sort-Object Name)) {
             $hint = $hints |
@@ -530,10 +538,31 @@ function Get-VdsHostMapping {
     param([Parameter(Mandatory)]$Hosts)
 
     foreach ($hostObject in $Hosts) {
-        $networkSystem = Get-View -Id $hostObject.ExtensionData.ConfigManager.NetworkSystem
+        if (-not (Test-HostQueryable -HostObject $hostObject)) {
+            Write-Warning ("Skipping VDS uplink query for {0}: connection state is {1}." -f $hostObject.Name, $hostObject.ConnectionState)
+            continue
+        }
 
-        foreach ($proxySwitch in @($networkSystem.NetworkInfo.ProxySwitch)) {
-            foreach ($pnicSpec in @($proxySwitch.Spec.Backing.PnicSpec)) {
+        try {
+            $networkSystem = Get-View -Id $hostObject.ExtensionData.ConfigManager.NetworkSystem -ErrorAction Stop
+        }
+        catch {
+            Write-Warning ("VDS uplink query failed for {0}: {1}" -f $hostObject.Name, $_.Exception.Message)
+            continue
+        }
+
+        $proxySwitches = @(
+            if ($networkSystem.NetworkInfo -and $networkSystem.NetworkInfo.ProxySwitch) {
+                $networkSystem.NetworkInfo.ProxySwitch
+            }
+        )
+
+        foreach ($proxySwitch in $proxySwitches) {
+            if (-not $proxySwitch -or -not $proxySwitch.Spec -or -not $proxySwitch.Spec.Backing) {
+                continue
+            }
+
+            foreach ($pnicSpec in @($proxySwitch.Spec.Backing.PnicSpec | Where-Object { $_ })) {
                 [pscustomobject]@{
                     Host          = $hostObject.Name
                     DvsName       = $proxySwitch.DvsName
@@ -582,8 +611,8 @@ function Get-VmNetworkInventory {
                 Type           = $adapter.Type
                 MacAddress     = $adapter.MacAddress
                 NetworkName    = $adapter.NetworkName
-                Connected      = $adapter.ConnectionState.Connected
-                StartConnected = $adapter.ConnectionState.StartConnected
+                Connected      = if ($adapter.ConnectionState) { $adapter.ConnectionState.Connected } else { $null }
+                StartConnected = if ($adapter.ConnectionState) { $adapter.ConnectionState.StartConnected } else { $null }
             }
         }
     }
@@ -642,41 +671,137 @@ function Get-VsanHealthSafe {
     }
 }
 
-function Get-VsanResyncSafe {
-    param([Parameter(Mandatory)]$Cluster)
+function Get-ResyncBytesLeft {
+    # Bytes left to sync for one resync component, whatever the property is
+    # called in this PowerCLI version. $null when none is found.
+    param($Component)
 
-    if (-not (Get-Command Get-VsanResyncingComponent -ErrorAction SilentlyContinue)) {
-        return [pscustomobject]@{
-            Status = 'UNKNOWN'
-            Note   = 'Get-VsanResyncingComponent is unavailable in the installed PowerCLI version.'
+    if ($null -eq $Component) {
+        return $null
+    }
+
+    foreach ($name in @('BytesLeftToSync', 'BytesToSync', 'BytesLeftToResync', 'BytesToResync')) {
+        $property = $Component.PSObject.Properties[$name]
+
+        if ($property -and $null -ne $property.Value -and [string]$property.Value -ne '') {
+            return [double]$property.Value
         }
     }
 
-    try {
-        $components = @(Get-VsanResyncingComponent -Cluster $Cluster -ErrorAction Stop)
+    return $null
+}
 
-        if ($components.Count -eq 0) {
+function Get-VsanResyncSafe {
+    # vSAN resync state for the cluster.
+    #   1. Get-VsanResyncingComponent (PowerCLI).
+    #   2. If that fails, esxcli "vsan debug resync summary get" on one
+    #      connected host, which reports the cluster-wide resync summary.
+    # The Note says which step failed, so an error is traceable.
+    param([Parameter(Mandatory)]$Cluster)
+
+    $cmdletNote = $null
+
+    if (Get-Command Get-VsanResyncingComponent -ErrorAction SilentlyContinue) {
+        $components = $null
+
+        try {
+            $components = @(Get-VsanResyncingComponent -Cluster $Cluster -ErrorAction Stop | Where-Object { $_ })
+        }
+        catch {
+            $cmdletNote = "Get-VsanResyncingComponent failed: $($_.Exception.Message)"
+        }
+
+        if ($null -ne $components) {
+            if ($components.Count -eq 0) {
+                return [pscustomobject]@{
+                    Status         = 'NONE'
+                    ComponentCount = 0
+                    Note           = 'No components are resyncing.'
+                    Components     = @()
+                }
+            }
+
+            # Sum by hand instead of Measure-Object -Property, which errors
+            # when the property name differs between PowerCLI versions.
+            $bytesLeft = 0.0
+            $bytesKnown = $false
+
+            foreach ($component in $components) {
+                $value = Get-ResyncBytesLeft -Component $component
+
+                if ($null -ne $value) {
+                    $bytesLeft += $value
+                    $bytesKnown = $true
+                }
+            }
+
             return [pscustomobject]@{
-                Status         = 'NONE'
-                ComponentCount = 0
-                Note           = 'No components are resyncing.'
-                Components     = @()
+                Status         = 'RESYNCING'
+                ComponentCount = $components.Count
+                GBLeftToSync   = if ($bytesKnown) { [math]::Round($bytesLeft / 1GB, 2) } else { $null }
+                Note           = if ($bytesKnown) { $null } else { 'Bytes left to sync not reported by this PowerCLI version.' }
+                Components     = $components
+            }
+        }
+    }
+    else {
+        $cmdletNote = 'Get-VsanResyncingComponent is unavailable in the installed PowerCLI version.'
+    }
+
+    # ---- Fallback: esxcli on one connected host -------------------------
+    try {
+        $esxHost = @(
+            Get-VMHost -Location $Cluster -ErrorAction Stop |
+                Where-Object { $_.ConnectionState -eq 'Connected' -or $_.ConnectionState -eq 'Maintenance' } |
+                Sort-Object Name
+        ) | Select-Object -First 1
+
+        if (-not $esxHost) {
+            throw 'no connected host to query.'
+        }
+
+        $esxcli  = Get-EsxCli -VMHost $esxHost -V2 -ErrorAction Stop
+        $summary = @($esxcli.vsan.debug.resync.summary.get.Invoke()) | Select-Object -First 1
+
+        if (-not $summary) {
+            throw 'esxcli returned no resync summary.'
+        }
+
+        # Field names vary by ESXi version, so find them by pattern.
+        $fields = @($summary.PSObject.Properties | Where-Object { $_.MemberType -match 'Property' })
+
+        $objectField = $fields | Where-Object { $_.Name -match 'Resync' -and $_.Name -match 'Object' -and $_.Name -notmatch 'Queue|Schedul' } | Select-Object -First 1
+        $bytesField  = $fields | Where-Object { $_.Name -match 'Bytes' } | Select-Object -First 1
+
+        $objectCount = if ($objectField) { [double]$objectField.Value } else { $null }
+        $bytes       = if ($bytesField)  { [double]$bytesField.Value }  else { $null }
+
+        $summaryText = ($fields | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; '
+        $source      = "esxcli vsan debug resync summary on $($esxHost.Name)"
+
+        $note = if ($cmdletNote) { "$cmdletNote Used $source instead. $summaryText" } else { "Used $source. $summaryText" }
+
+        if ($null -eq $objectCount -and $null -eq $bytes) {
+            return [pscustomobject]@{
+                Status = 'UNKNOWN'
+                Note   = "$note (could not tell from these fields whether anything is resyncing)"
             }
         }
 
-        $bytesLeft = ($components | Measure-Object -Property BytesLeftToSync -Sum).Sum
+        $resyncing = ($objectCount -gt 0) -or ($bytes -gt 0)
 
         return [pscustomobject]@{
-            Status         = 'RESYNCING'
-            ComponentCount = $components.Count
-            GBLeftToSync   = [math]::Round((([double]$bytesLeft) / 1GB), 2)
-            Components     = $components
+            Status         = if ($resyncing) { 'RESYNCING' } else { 'NONE' }
+            ComponentCount = $objectCount
+            GBLeftToSync   = if ($null -ne $bytes) { [math]::Round($bytes / 1GB, 2) } else { $null }
+            Note           = $note
+            Components     = @()
         }
     }
     catch {
         return [pscustomobject]@{
             Status = 'ERROR'
-            Note   = $_.Exception.Message
+            Note   = (@($cmdletNote, "esxcli fallback failed: $($_.Exception.Message)") | Where-Object { $_ }) -join ' '
         }
     }
 }
@@ -1813,8 +1938,14 @@ function Write-RunSummaryHtml {
         $href = [System.Net.WebUtility]::HtmlEncode([string]$item.ReportRelative)
         $overallCell = [System.Net.WebUtility]::HtmlEncode([string]$item.Overall)
 
+        if ($item.PSObject.Properties['Error'] -and $item.Error) {
+            $overallCell += "<br><small>Script error: $([System.Net.WebUtility]::HtmlEncode([string]$item.Error))</small>"
+        }
+
+        $hostLink = if ($item.ReportRelative) { "<a href='$href'>$hostCell</a>" } else { $hostCell }
+
         "<tr class='$class'>" +
-        "<td><a href='$href'>$hostCell</a></td>" +
+        "<td>$hostLink</td>" +
         "<td>$overallCell</td>" +
         "<td>$($item.Pass)</td>" +
         "<td>$($item.Warn)</td>" +
@@ -2968,8 +3099,13 @@ function Get-HostChecks {
     foreach ($ping in (Test-VsanVmkConnectivity -SourceHost $TargetHost -AllHosts $AllHosts)) {
         $checks.Add([pscustomobject]@{
             Check  = "vSAN vmkping to $($ping.TargetHost)"
-            Result = $ping.Result
-            Detail = if ($ping.Detail) {
+            # ERROR = the ping could not be run (esxcli call failed), which is
+            # not proof the path is down: WARN and say so.
+            Result = if ($ping.Result -eq 'ERROR') { 'WARN' } else { $ping.Result }
+            Detail = if ($ping.Result -eq 'ERROR') {
+                "Could not run the vmkping (verify by hand: vmkping -I $($ping.SourceVmk) $($ping.TargetIP)): $($ping.Detail)"
+            }
+            elseif ($ping.Detail) {
                 $ping.Detail
             }
             else {
@@ -2982,8 +3118,13 @@ function Get-HostChecks {
     foreach ($ping in (Test-VmkJumboConnectivity -SourceHost $TargetHost -AllHosts $AllHosts -Size $jumboSize)) {
         $checks.Add([pscustomobject]@{
             Check  = "Jumbo $($ping.TrafficType) vmkping to $($ping.TargetHost) ($($ping.Size)B, DF)"
-            Result = $ping.Result
-            Detail = $ping.Detail
+            Result = if ($ping.Result -eq 'ERROR') { 'WARN' } else { $ping.Result }
+            Detail = if ($ping.Result -eq 'ERROR') {
+                "Could not run the jumbo vmkping (verify by hand: vmkping -I $($ping.SourceVmk) -d -s $($ping.Size) $($ping.TargetIP)): $($ping.Detail)"
+            }
+            else {
+                $ping.Detail
+            }
         })
     }
 
@@ -2999,11 +3140,19 @@ function Get-HostChecks {
         Result = switch ($resync.Status) {
             'NONE'      { 'PASS' }
             'RESYNCING' { 'WARN' }
-            'ERROR'     { 'FAIL' }
+            'ERROR'     { 'WARN' }
             'UNKNOWN'   { 'WARN' }
             default     { 'REVIEW' }
         }
-        Detail = ($resync | Out-String).Trim()
+        Detail = (
+            @(
+                "Status=$($resync.Status)"
+                if ($resync.PSObject.Properties['ComponentCount'] -and $null -ne $resync.ComponentCount) { "Components=$($resync.ComponentCount)" }
+                if ($resync.PSObject.Properties['GBLeftToSync'] -and $null -ne $resync.GBLeftToSync) { "GBLeftToSync=$($resync.GBLeftToSync)" }
+                if ($resync.Status -eq 'ERROR') { 'Could not read resync state - check Monitor > vSAN > Resyncing Objects in vCenter.' }
+                if ($resync.PSObject.Properties['Note'] -and $resync.Note) { $resync.Note }
+            ) -join '; '
+        )
     })
 
     $certExpiry = Get-VMHostCertExpirySafe -HostObject $TargetHost -WarnDays $certWarn
@@ -3511,6 +3660,7 @@ function Invoke-HostValidationParallel {
         'Get-VmkDetail'
         'Get-VdsHostMapping'
         'Get-VmNetworkInventory'
+        'Get-ResyncBytesLeft'
         'Get-VsanResyncSafe'
         'Get-IPv4Network'
         'Find-PingCount'
@@ -3802,12 +3952,25 @@ function Invoke-EnvironmentValidation {
             -ClusterName $clusterName `
             -HostName $(if ($selectedHost) { $selectedHost.Name } else { $null })
 
+        # Evidence only: a failure here is reported and the run carries on.
         $stage = 'reading distributed port groups'
-        $portgroups = @(Get-DistributedPortgroupDetail -VCenterName $vCenterName)
+        $portgroups = @()
+        try {
+            $portgroups = @(Get-DistributedPortgroupDetail -VCenterName $vCenterName)
+        }
+        catch {
+            Write-Warning "Could not read distributed port groups: $($_.Exception.Message)"
+        }
         $portgroups | Export-CsvSafe -Path (Join-Path $run.ClusterFolder 'VDS-Portgroups.csv')
 
         $stage = 'reading recent events'
-        $recentEvents = @(Get-RecentCriticalEvents -Entity $cluster -Hours 24)
+        $recentEvents = @()
+        try {
+            $recentEvents = @(Get-RecentCriticalEvents -Entity $cluster -Hours 24)
+        }
+        catch {
+            Write-Warning "Could not read recent events: $($_.Exception.Message)"
+        }
         $recentEvents | Export-CsvSafe -Path (Join-Path $run.ClusterFolder 'Recent-Warnings-Errors.csv')
 
         $stage = 'reading vSAN health'
@@ -3825,17 +3988,37 @@ function Invoke-EnvironmentValidation {
         )
 
         if ($resyncObjects.Count -gt 0) {
-            $resyncObjects |
-                Select-Object *, @{
-                    Name       = 'GBLeftToSync'
-                    Expression = { [math]::Round((([double]$_.BytesLeftToSync) / 1GB), 2) }
-                } |
-                Export-Csv `
-                    -Path (Join-Path $run.ClusterFolder 'vSAN-Resyncing-Objects.csv') `
-                    -NoTypeInformation `
-                    -Encoding UTF8
+            # Evidence only: a problem writing this file must not stop the run.
+            try {
+                $resyncObjects |
+                    ForEach-Object {
+                        $component = $_
+                        $row = [ordered]@{}
 
-            Write-Host ("  vSAN resyncing objects: {0} component(s) -> vSAN-Resyncing-Objects.csv" -f $resyncObjects.Count) -ForegroundColor DarkGray
+                        foreach ($property in $component.PSObject.Properties) {
+                            if ($property.MemberType -match 'Property' -and
+                                $property.Name -and
+                                $property.Name -ne 'ExtensionData' -and
+                                -not $row.Contains($property.Name)) {
+                                $row[$property.Name] = [string]$property.Value
+                            }
+                        }
+
+                        $bytesLeft = Get-ResyncBytesLeft -Component $component
+                        $row['GBLeftToSyncCalc'] = if ($null -ne $bytesLeft) { [math]::Round($bytesLeft / 1GB, 2) } else { $null }
+
+                        [pscustomobject]$row
+                    } |
+                    Export-Csv `
+                        -Path (Join-Path $run.ClusterFolder 'vSAN-Resyncing-Objects.csv') `
+                        -NoTypeInformation `
+                        -Encoding UTF8
+
+                Write-Host ("  vSAN resyncing objects: {0} component(s) -> vSAN-Resyncing-Objects.csv" -f $resyncObjects.Count) -ForegroundColor DarkGray
+            }
+            catch {
+                Write-Warning "Could not write vSAN-Resyncing-Objects.csv: $($_.Exception.Message)"
+            }
         }
 
         Write-Host 'Cluster-level checks done; validating hosts...' -ForegroundColor DarkGray
@@ -3875,15 +4058,47 @@ function Invoke-EnvironmentValidation {
             foreach ($hostObject in $targetHosts) {
                 Write-Host "Validating host: $($hostObject.Name)" -ForegroundColor Cyan
 
-                $rollup = Invoke-HostValidation `
-                    -HostObject $hostObject `
-                    -Cluster $cluster `
-                    -AllHosts $allHosts `
-                    -VsanResync $vsanResync `
-                    -Run $run `
-                    -BaselinePath $baselinePath `
-                    -Mode $Mode `
-                    -ClusterName $clusterName
+                # One host's script error must not skip the rest of the
+                # cluster: record it as NOT READY with the error and move on.
+                try {
+                    $rollup = Invoke-HostValidation `
+                        -HostObject $hostObject `
+                        -Cluster $cluster `
+                        -AllHosts $allHosts `
+                        -VsanResync $vsanResync `
+                        -Run $run `
+                        -BaselinePath $baselinePath `
+                        -Mode $Mode `
+                        -ClusterName $clusterName
+                }
+                catch {
+                    $hostError = $_
+                    $where = if ($hostError.InvocationInfo) {
+                        "$($hostError.InvocationInfo.MyCommand) line $($hostError.InvocationInfo.ScriptLineNumber)"
+                    }
+                    else {
+                        'unknown location'
+                    }
+
+                    $errorText = "$($hostError.Exception.GetType().Name) in $($where): $($hostError.Exception.Message)"
+
+                    Write-Host "  $($hostObject.Name): SCRIPT ERROR - host not fully validated" -ForegroundColor Red
+                    Write-Host "      $errorText" -ForegroundColor Red
+
+                    if ($hostError.ScriptStackTrace) {
+                        Write-Host $hostError.ScriptStackTrace -ForegroundColor DarkGray
+                    }
+
+                    $rollup = [pscustomobject]@{
+                        Host           = $hostObject.Name
+                        Overall        = 'NOT READY'
+                        Pass           = 0
+                        Warn           = 0
+                        Fail           = 1
+                        ReportRelative = $null
+                        Error          = $errorText
+                    }
+                }
 
                 $hostRollups.Add($rollup)
             }
