@@ -803,7 +803,7 @@ function Get-VsanResyncSafe {
                     $etaText = if ($null -ne $etaMinutes -and $etaMinutes -gt 0) { "; ETA ~$etaMinutes min" } else { '' }
 
                     $source = if ($cmdletNote) {
-                        'Source: Get-VsanResyncingOverview (Get-VsanResyncingComponent is not supported by this PowerCLI/vSAN combination).'
+                        "Source: Get-VsanResyncingOverview, because $cmdletNote"
                     }
                     else {
                         'Source: Get-VsanResyncingOverview.'
