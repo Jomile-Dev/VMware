@@ -802,18 +802,15 @@ function Get-VsanResyncSafe {
 
                     $etaText = if ($null -ne $etaMinutes -and $etaMinutes -gt 0) { "; ETA ~$etaMinutes min" } else { '' }
 
-                    $source = if ($cmdletNote) {
-                        "Source: Get-VsanResyncingOverview, because $cmdletNote"
-                    }
-                    else {
-                        'Source: Get-VsanResyncingOverview.'
-                    }
-
+                    # The Get-VsanResyncingComponent error (if any) is kept in
+                    # FallbackReason and saved to vSAN-Resync.xml, not shown in
+                    # the check Detail, because the overview result is valid.
                     return [pscustomobject]@{
                         Status         = if ($totalObjects -gt 0 -or $totalGB -gt 0) { 'RESYNCING' } else { 'NONE' }
                         ComponentCount = $totalObjects
                         GBLeftToSync   = [math]::Round($totalGB, 2)
-                        Note           = "Objects to sync=$totalObjects ($breakdown)$etaText. $source"
+                        Note           = "Objects to sync=$totalObjects ($breakdown)$etaText. Source: Get-VsanResyncingOverview."
+                        FallbackReason = $cmdletNote
                         Components     = @()
                     }
                 }
