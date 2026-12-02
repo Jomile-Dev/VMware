@@ -693,8 +693,9 @@ function Get-ResyncBytesLeft {
 
 function Get-VsanResyncSafe {
     # vSAN resync state for the cluster.
-    #   1. Get-VsanResyncingComponent (PowerCLI).
-    #   2. If that fails, esxcli "vsan debug resync summary get" on one
+    #   1. Get-VsanResyncingComponent (PowerCLI, per component).
+    #   2. If that fails, Get-VsanResyncingOverview (PowerCLI, cluster summary).
+    #   3. If that fails too, esxcli "vsan debug resync summary get" on one
     #      connected host, which reports the cluster-wide resync summary.
     # The Note says which step failed, so an error is traceable.
     param([Parameter(Mandatory)]$Cluster)
@@ -748,7 +749,71 @@ function Get-VsanResyncSafe {
         $cmdletNote = 'Get-VsanResyncingComponent is unavailable in the installed PowerCLI version.'
     }
 
-    # ---- Fallback: esxcli on one connected host -------------------------
+    # ---- Fallback 1: Get-VsanResyncingOverview (cluster summary) ---------
+    # Some PowerCLI / vSAN version pairs fail Get-VsanResyncingComponent with
+    # "Missing value for non optional field objectType"; the overview cmdlet
+    # uses a different call and may still work.
+    $overviewNote = $null
+
+    if (Get-Command Get-VsanResyncingOverview -ErrorAction SilentlyContinue) {
+        try {
+            $overview = @(Get-VsanResyncingOverview -Cluster $Cluster -ErrorAction Stop) | Select-Object -First 1
+
+            if ($overview) {
+                $overviewFields = @(
+                    $overview.PSObject.Properties |
+                        Where-Object { $_.MemberType -match 'Property' -and $_.Name -ne 'Cluster' }
+                )
+
+                $objectTotal = 0.0
+                $gbTotal     = 0.0
+                $numbersSeen = $false
+
+                foreach ($field in $overviewFields) {
+                    $number = 0.0
+                    if (-not [double]::TryParse([string]$field.Value, [ref]$number)) {
+                        continue
+                    }
+
+                    if ($field.Name -match 'Objects' -and $field.Name -notmatch 'ETA') {
+                        $objectTotal += $number
+                        $numbersSeen = $true
+                    }
+                    elseif ($field.Name -match 'GB') {
+                        $gbTotal += $number
+                        $numbersSeen = $true
+                    }
+                }
+
+                if ($numbersSeen) {
+                    $fieldText = ($overviewFields | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; '
+                    $prefix    = if ($cmdletNote) { "$cmdletNote Used Get-VsanResyncingOverview instead." } else { 'Used Get-VsanResyncingOverview.' }
+
+                    return [pscustomobject]@{
+                        Status         = if ($objectTotal -gt 0 -or $gbTotal -gt 0) { 'RESYNCING' } else { 'NONE' }
+                        ComponentCount = $objectTotal
+                        GBLeftToSync   = [math]::Round($gbTotal, 2)
+                        Note           = "$prefix $fieldText"
+                        Components     = @()
+                    }
+                }
+
+                $overviewNote = 'Get-VsanResyncingOverview returned no object or data counts.'
+            }
+            else {
+                $overviewNote = 'Get-VsanResyncingOverview returned nothing.'
+            }
+        }
+        catch {
+            $overviewNote = "Get-VsanResyncingOverview failed: $($_.Exception.Message)"
+        }
+    }
+
+    if ($overviewNote) {
+        $cmdletNote = (@($cmdletNote, $overviewNote) | Where-Object { $_ }) -join ' '
+    }
+
+    # ---- Fallback 2: esxcli on one connected host -------------------------
     try {
         $esxHost = @(
             Get-VMHost -Location $Cluster -ErrorAction Stop |
