@@ -709,7 +709,7 @@ function Get-VsanResyncSafe {
             $components = @(Get-VsanResyncingComponent -Cluster $Cluster -ErrorAction Stop | Where-Object { $_ })
         }
         catch {
-            $cmdletNote = "Get-VsanResyncingComponent failed: $($_.Exception.Message)"
+            $cmdletNote = "Get-VsanResyncingComponent failed: $(([string]$_.Exception.Message -replace '\s+', ' ').Trim())"
         }
 
         if ($null -ne $components) {
@@ -760,40 +760,60 @@ function Get-VsanResyncSafe {
             $overview = @(Get-VsanResyncingOverview -Cluster $Cluster -ErrorAction Stop) | Select-Object -First 1
 
             if ($overview) {
-                $overviewFields = @(
-                    $overview.PSObject.Properties |
-                        Where-Object { $_.MemberType -match 'Property' -and $_.Name -ne 'Cluster' }
-                )
-
-                $objectTotal = 0.0
-                $gbTotal     = 0.0
-                $numbersSeen = $false
-
-                foreach ($field in $overviewFields) {
+                $readNumber = {
+                    param($Name)
+                    $property = $overview.PSObject.Properties[$Name]
                     $number = 0.0
-                    if (-not [double]::TryParse([string]$field.Value, [ref]$number)) {
-                        continue
-                    }
-
-                    if ($field.Name -match 'Objects' -and $field.Name -notmatch 'ETA') {
-                        $objectTotal += $number
-                        $numbersSeen = $true
-                    }
-                    elseif ($field.Name -match 'GB') {
-                        $gbTotal += $number
-                        $numbersSeen = $true
-                    }
+                    if ($property -and [double]::TryParse([string]$property.Value, [ref]$number)) { return $number }
+                    return $null
                 }
 
-                if ($numbersSeen) {
-                    $fieldText = ($overviewFields | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; '
-                    $prefix    = if ($cmdletNote) { "$cmdletNote Used Get-VsanResyncingOverview instead." } else { 'Used Get-VsanResyncingOverview.' }
+                $activeObjects    = & $readNumber 'ActiveObjectsToSync'
+                $queuedObjects    = & $readNumber 'QueuedObjectsToSync'
+                $suspendedObjects = & $readNumber 'SuspendedObjectsToSync'
+                $activeGB         = & $readNumber 'ActiveDataToSyncGB'
+                $queuedGB         = & $readNumber 'QueuedDataToSyncGB'
+                $suspendedGB      = & $readNumber 'SuspendedDataToSyncGB'
+                $etaMinutes       = & $readNumber 'TotalResyncingObjectRecoveryETAMinutes'
+
+                # Use the Total* fields when present. Total already includes
+                # active + queued + suspended, so adding them all would count
+                # everything twice.
+                $totalObjects = & $readNumber 'TotalObjectsToSync'
+                if ($null -eq $totalObjects) {
+                    $totalObjects = [double](@($activeObjects, $queuedObjects, $suspendedObjects) | Where-Object { $null -ne $_ } | Measure-Object -Sum).Sum
+                }
+
+                $totalGB = & $readNumber 'TotalDataToSyncGB'
+                if ($null -eq $totalGB) {
+                    $totalGB = [double](@($activeGB, $queuedGB, $suspendedGB) | Where-Object { $null -ne $_ } | Measure-Object -Sum).Sum
+                }
+
+                $hasCounts = ($null -ne (& $readNumber 'TotalObjectsToSync')) -or
+                             ($null -ne (& $readNumber 'TotalDataToSyncGB')) -or
+                             ($null -ne $activeObjects) -or ($null -ne $activeGB)
+
+                if ($hasCounts) {
+                    $breakdown = @(
+                        if ($null -ne $activeObjects -or $null -ne $activeGB) { "active $activeObjects obj / $([math]::Round([double]$activeGB, 1)) GB" }
+                        if ($null -ne $queuedObjects -or $null -ne $queuedGB) { "queued $queuedObjects obj / $([math]::Round([double]$queuedGB, 1)) GB" }
+                        if ($null -ne $suspendedObjects -or $null -ne $suspendedGB) { "suspended $suspendedObjects obj / $([math]::Round([double]$suspendedGB, 1)) GB" }
+                    ) -join ', '
+
+                    $etaText = if ($null -ne $etaMinutes -and $etaMinutes -gt 0) { "; ETA ~$etaMinutes min" } else { '' }
+
+                    $source = if ($cmdletNote) {
+                        'Source: Get-VsanResyncingOverview (Get-VsanResyncingComponent is not supported by this PowerCLI/vSAN combination).'
+                    }
+                    else {
+                        'Source: Get-VsanResyncingOverview.'
+                    }
 
                     return [pscustomobject]@{
-                        Status         = if ($objectTotal -gt 0 -or $gbTotal -gt 0) { 'RESYNCING' } else { 'NONE' }
-                        ComponentCount = $objectTotal
-                        GBLeftToSync   = [math]::Round($gbTotal, 2)
-                        Note           = "$prefix $fieldText"
+                        Status         = if ($totalObjects -gt 0 -or $totalGB -gt 0) { 'RESYNCING' } else { 'NONE' }
+                        ComponentCount = $totalObjects
+                        GBLeftToSync   = [math]::Round($totalGB, 2)
+                        Note           = "Objects to sync=$totalObjects ($breakdown)$etaText. $source"
                         Components     = @()
                     }
                 }
