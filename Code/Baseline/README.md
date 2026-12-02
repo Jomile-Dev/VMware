@@ -101,7 +101,7 @@ Per cluster:
 - distributed port groups
 - recent warning and error events
 - vSAN health
-- vSAN resynchronisation state (PowerCLI first, then `esxcli vsan debug resync summary get` on one host if the cmdlet fails)
+- vSAN resynchronisation state: `Get-VsanResyncingComponent`, then `Get-VsanResyncingOverview`, then `esxcli vsan debug resync summary get` on one host, using the first that works
 
 Per host:
 
