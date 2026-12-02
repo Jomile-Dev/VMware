@@ -1640,7 +1640,17 @@ function Compare-CsvFile {
 
         # Also FAIL baseline records that no longer exist in the current run
         # (a datastore, HBA or LUN that has disappeared).
-        [switch]$ReportMissing
+        [switch]$ReportMissing,
+
+        # Result for a changed value. FAIL by default; WARN for values that
+        # are allowed to change (for example the switch/port after a move).
+        [ValidateSet('FAIL', 'WARN')][string]$DifferenceResult = 'FAIL',
+
+        # Text added after a changed value, e.g. what to confirm.
+        [string]$DifferenceNote = '',
+
+        # Prefix for the Object column, e.g. 'Switch' -> 'Switch SwitchPortId'.
+        [string]$Label = ''
     )
 
     if (-not (Test-Path $BaselineFile)) {
@@ -1695,11 +1705,14 @@ function Compare-CsvFile {
             $actualValue   = Get-RowValue $item $property
 
             if ($expectedValue -ne $actualValue) {
+                $difference = "Expected='$expectedValue' Actual='$actualValue'"
+                if ($DifferenceNote) { $difference = "$difference. $DifferenceNote" }
+
                 $results.Add([pscustomobject]@{
-                    Result     = 'FAIL'
-                    Object     = $property
+                    Result     = $DifferenceResult
+                    Object     = if ($Label) { "$Label $property" } else { $property }
                     Key        = $key
-                    Difference = "Expected='$expectedValue' Actual='$actualValue'"
+                    Difference = $difference
                 })
             }
         }
@@ -3529,9 +3542,13 @@ function Invoke-HostValidation {
                 'DiscoveryProtocol',
                 'SwitchSystemName',
                 'SwitchDeviceId',
-                'SwitchPortId',
-                'SpeedMb'
-            )
+                'SwitchPortId'
+            ) `
+            -DifferenceResult 'WARN' `
+            -Label 'Switch' `
+            -DifferenceNote 'Different switch or port from the baseline; expected after a server move - confirm it is the intended switch and port.'
+            # NIC speed is not compared here: Physical-NICs.csv already
+            # compares SpeedMb, and a speed drop stays a FAIL there.
 
         $comparisons += Compare-CsvFile `
             -BaselineFile (Join-Path $baselineHostFolder 'VMkernel.csv') `
