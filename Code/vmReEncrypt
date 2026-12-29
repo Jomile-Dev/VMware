@@ -1,0 +1,909 @@
+# ============================================================================
+# VM ENCRYPTION KEY REPORT AND RE-ENCRYPT FROM CSV
+#
+# Menu:
+#   1. Report    - every encrypted VM with its key provider and key ID,
+#                  plus every key provider and its KMS certificate expiry
+#   2. Preview   - check the CSV and show what would happen (NO changes)
+#   3. Re-encrypt - same as VM Policies > Re-encrypt, for the VMs you pick (LIVE)
+#   4. Validate  - re-check VMs from an earlier Live results CSV (NO changes)
+#   5. Exit
+#
+# Re-encrypt here is a SHALLOW rekey: it replaces the key encryption key on the
+# VM home and all encrypted disks. Disk data is not rewritten.
+#
+# Works in PowerShell ISE (Windows PowerShell 5.1): open the file, press F5.
+# Requires: VMware PowerCLI 12.3 or later (Set-VM -KeyProvider)
+# Privileges: Cryptographic operations > Recrypt, Manage keys,
+#             Manage key servers; plus normal VM configuration rights
+# ============================================================================
+#
+# HOW TO USE
+#   1. Run option 1. It writes EncryptedVMs_<time>.csv to the Reports folder.
+#   2. Copy that file to $CsvPath (below). In the Action column type ReEncrypt
+#      for each VM you want. Leave Action blank to do nothing for that VM.
+#   3. TargetKeyProvider: type a provider name, or leave blank to use the
+#      default key provider of the VM's cluster (or of the vCenter if none).
+#   4. Run option 2, check the preview, then run option 3.
+#
+# CSV COLUMNS
+#   VMName, Action        - required
+#   TargetKeyProvider     - optional
+#   vCenter, VMId         - optional, filled in by option 1. They identify the
+#                           exact VM when two VMs share a name.
+# ============================================================================
+
+# ============================================================================
+# CONFIGURATION SECTION
+# ============================================================================
+
+# vCenter servers - REPLACE WITH YOUR ACTUAL SERVER NAMES
+$vCenterServers = @(
+    '<vcenter-01-fqdn>',
+    '<vcenter-02-fqdn>'
+)
+
+$MainDirectory   = 'C:\Temp\VMReEncrypt'                     # Main working directory
+$CsvPath         = Join-Path $MainDirectory 'reencrypt-list.csv'
+$OutputFolder    = Join-Path $MainDirectory 'Reports'        # CSV reports and logs
+
+# Saved credential file. If it does not exist you are prompted instead.
+# Create it with: Get-Credential | Export-Clixml -Path 'C:\Temp\VMReEncrypt\vcenter_creds.xml'
+$CredentialPath  = Join-Path $MainDirectory 'vcenter_creds.xml'
+
+$IgnoreInvalidCerts = $true    # $true = accept self-signed vCenter certificates
+$CertWarnDays       = 60       # Flag KMS certificates that expire within this many days
+$ValidateTimeoutSec = 60       # How long to wait for the new key to show on a VM
+$MaxFailuresInARow  = 3        # Stop the run after this many failures in a row
+
+# SAFETY: VMs in these two states are skipped unless you set the value to $true.
+#
+# A powered-on VM with Changed Block Tracking (most VMs that are backed up) can
+# POWER OFF after a rekey on vCenter 8 before 8.0 U3e. See Broadcom KB 387897.
+$AllowPoweredOnWithCbt = $false
+#
+# Encrypted independent disks may keep the OLD key. See Broadcom KB 457649.
+$AllowIndependentDisks = $false
+
+# ============================================================================
+# LOGGING
+# ============================================================================
+
+function Write-Log {
+    param(
+        [string]$Message,
+        [ValidateSet('INFO', 'OK', 'WARN', 'ERROR')][string]$Level = 'INFO'
+    )
+    $colour = @{ INFO = 'Gray'; OK = 'Green'; WARN = 'Yellow'; ERROR = 'Red' }[$Level]
+    $line   = '{0} [{1}] {2}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
+    Write-Host $line -ForegroundColor $colour
+    Add-Content -Path $script:LogPath -Value $line -Encoding UTF8 -ErrorAction Stop
+}
+
+function Show-Table {
+    param($Rows, [string[]]$Columns)
+    # Sent through Write-Host so it never mixes with a function's return value
+    Write-Host ($Rows | Format-Table -Property $Columns -AutoSize | Out-String -Width 220)
+}
+
+# ============================================================================
+# CONNECT
+# ============================================================================
+
+function Connect-AllVCenters {
+    $cred = $null
+    if (Test-Path -Path $CredentialPath) {
+        $cred = Import-Clixml -Path $CredentialPath
+        Write-Log "Credentials loaded from $CredentialPath"
+    }
+
+    $names = @($vCenterServers | Where-Object { $_ -and $_.Trim() -and $_ -notlike '<*' } |
+               ForEach-Object { $_.Trim() } | Select-Object -Unique)
+    if ($names.Count -eq 0) { throw 'Set $vCenterServers at the top of the script first.' }
+
+    foreach ($name in $names) {
+        # ISE keeps sessions open between runs - reuse one and leave it open afterwards
+        $existing = @($global:DefaultVIServers | Where-Object { $_.Name -eq $name -and $_.IsConnected })
+        if ($existing.Count -gt 0) {
+            $script:Servers += $existing[0]
+            Write-Log "[$name] Using the connection that is already open" 'OK'
+            continue
+        }
+        if (-not $cred) { $cred = Get-Credential -Message 'Enter vCenter credentials' }
+        if (-not $cred) { throw 'No credentials provided.' }
+        try {
+            $srv = Connect-VIServer -Server $name -Credential $cred -ErrorAction Stop
+            $script:Servers += $srv
+            $script:OpenedServers += $srv
+            Write-Log "[$name] Connected" 'OK'
+        }
+        catch {
+            Write-Log "[$name] Connection failed: $($_.Exception.Message)" 'ERROR'
+        }
+    }
+    if ($script:Servers.Count -eq 0) { throw 'Failed to connect to any vCenter server.' }
+    if ($script:Servers.Count -lt $names.Count) {
+        Write-Log "Connected to $($script:Servers.Count) of $($names.Count) vCenters - reports will be INCOMPLETE" 'WARN'
+    }
+}
+
+# ============================================================================
+# READ KEY PROVIDERS
+# ============================================================================
+
+function Get-CryptoManager {
+    param($Server)
+    Get-View -Id $Server.ExtensionData.Content.CryptoManager -Server $Server -ErrorAction Stop
+}
+
+function Get-CertFields {
+    param($Cert)
+    $out = @{ Subject = ''; Issuer = ''; Expires = ''; DaysLeft = ''; Status = 'Not reported' }
+    if ($Cert) {
+        $days = [int][math]::Floor(($Cert.NotAfter.ToUniversalTime() - (Get-Date).ToUniversalTime()).TotalDays)
+        $out.Subject  = $Cert.Subject
+        $out.Issuer   = $Cert.Issuer
+        $out.Expires  = $Cert.NotAfter.ToString('yyyy-MM-dd')
+        $out.DaysLeft = $days
+        $out.Status   = if ($days -lt 0) { 'EXPIRED' } elseif ($days -le $CertWarnDays) { 'Expiring soon' } else { 'OK' }
+    }
+    $out
+}
+
+# One row per KMS server (one row in total for a native key provider)
+function Get-ProviderRows {
+    param($Server)
+
+    $cm        = Get-CryptoManager -Server $Server
+    $providers = @($cm.KmipServers | Where-Object { $_ })
+
+    foreach ($p in $providers) {
+        $isNative = ([string]$p.ManagementType -eq 'nativeProvider')
+        $status   = $null
+        $note     = ''
+        if (-not $isNative) {
+            try {
+                $status = @($cm.RetrieveKmipServersStatus(@($p)))[0]
+            }
+            catch {
+                $note = "Status not available: $($_.Exception.Message)"
+                Write-Log "[$($Server.Name)] $($p.ClusterId.Id): $note" 'WARN'
+            }
+        }
+        $client = Get-CertFields -Cert $(if ($status) { $status.ClientCertInfo })
+
+        $kmsList = @($p.Servers | Where-Object { $_ })
+        if ($kmsList.Count -eq 0) { $kmsList = @($null) }
+
+        foreach ($kms in $kmsList) {
+            $kmsStatus = $null
+            if ($kms -and $status) {
+                $kmsStatus = @($status.Servers | Where-Object { $_.Name -eq $kms.Name })[0]
+            }
+            $cert = Get-CertFields -Cert $(if ($kmsStatus) { $kmsStatus.CertInfo })
+            [pscustomobject][ordered]@{
+                vCenter           = $Server.Name
+                KeyProvider       = $p.ClusterId.Id
+                Type              = if ($isNative) { 'Native' } else { [string]$p.ManagementType }
+                vCenterDefault    = $p.UseAsDefault
+                NativeBackedUp    = if ($isNative) { $p.HasBackup } else { '' }
+                OverallStatus     = if ($status) { [string]$status.OverallStatus } else { '' }
+                KmsServer         = if ($kms) { $kms.Name } else { '' }
+                KmsAddress        = if ($kms) { '{0}:{1}' -f $kms.Address, $kms.Port } else { '' }
+                KmsConnection     = if ($kmsStatus) { [string]$kmsStatus.ConnectionStatus } else { '' }
+                ServerCertStatus  = if ($isNative) { 'N/A' } else { $cert.Status }
+                ServerCertExpires = $cert.Expires
+                ServerCertDays    = $cert.DaysLeft
+                ServerCertSubject = $cert.Subject
+                ServerCertIssuer  = $cert.Issuer
+                ClientCertStatus  = if ($isNative) { 'N/A' } else { $client.Status }
+                ClientCertExpires = $client.Expires
+                ClientCertDays    = $client.DaysLeft
+                ClientCertSubject = $client.Subject
+                Note              = $note
+            }
+        }
+    }
+}
+
+# ============================================================================
+# READ VMs
+# ============================================================================
+
+$VmProperties = @('Name', 'Runtime', 'Snapshot', 'Config.KeyId', 'Config.Template',
+                  'Config.ChangeTrackingEnabled', 'Config.Hardware.Device')
+
+function Test-SnapshotBranch {
+    param($Nodes)
+    # $true if any snapshot has more than one child (or there is more than one root)
+    $list = @($Nodes | Where-Object { $_ })
+    if ($list.Count -gt 1) { return $true }
+    if ($list.Count -eq 0) { return $false }
+    return (Test-SnapshotBranch -Nodes $list[0].ChildSnapshotList)
+}
+
+function Get-ProviderName {
+    param($KeyId)
+    if ($KeyId -and $KeyId.ProviderId) { [string]$KeyId.ProviderId.Id } else { '' }
+}
+
+# Turn a VM view into the facts this script uses
+function ConvertTo-VmFacts {
+    param($View, $Server)
+
+    $devices = @($View.Config.Hardware.Device | Where-Object { $_ })
+    $disks   = @($devices | Where-Object { $_.GetType().Name -eq 'VirtualDisk' } | ForEach-Object {
+        [pscustomobject]@{
+            Key         = $_.Key
+            Label       = $_.DeviceInfo.Label
+            KeyId       = if ($_.Backing.KeyId) { [string]$_.Backing.KeyId.KeyId } else { '' }
+            Provider    = Get-ProviderName -KeyId $_.Backing.KeyId
+            Independent = ([string]$_.Backing.DiskMode -like 'independent*')
+            HasParent   = [bool]$_.Backing.Parent
+        }
+    })
+    $ideKeys = @($devices | Where-Object { $_.GetType().Name -eq 'VirtualIDEController' } | ForEach-Object { $_.Key })
+
+    [pscustomobject]@{
+        Name         = $View.Name
+        VMId         = $View.MoRef.Value
+        Server       = $Server
+        HostId       = if ($View.Runtime.Host) { $View.Runtime.Host.Value } else { '' }
+        PowerState   = [string]$View.Runtime.PowerState
+        Connection   = [string]$View.Runtime.ConnectionState
+        CryptoState  = [string]$View.Runtime.CryptoState
+        Template     = [bool]$View.Config.Template
+        Cbt          = [bool]$View.Config.ChangeTrackingEnabled
+        HomeKeyId    = if ($View.Config.KeyId) { [string]$View.Config.KeyId.KeyId } else { '' }
+        HomeProvider = Get-ProviderName -KeyId $View.Config.KeyId
+        Disks        = $disks
+        EncDisks     = @($disks | Where-Object { $_.KeyId })
+        HasSnapshot  = [bool]$View.Snapshot
+        Branched     = if ($View.Snapshot) { Test-SnapshotBranch -Nodes $View.Snapshot.RootSnapshotList } else { $false }
+        UsesIde      = (@($devices | Where-Object { $_.ControllerKey -and $ideKeys -contains $_.ControllerKey }).Count -gt 0)
+    }
+}
+
+function Get-VmFactsById {
+    param([string]$VMId, $Server)
+    $view = Get-View -Id "VirtualMachine-$VMId" -Property $VmProperties -Server $Server -ErrorAction Stop
+    ConvertTo-VmFacts -View $view -Server $Server
+}
+
+# Everything needed from one vCenter, read once
+function Get-Inventory {
+    $inventory = @{}
+    foreach ($srv in $script:Servers) {
+        Write-Log "[$($srv.Name)] Reading key providers, hosts and VMs..."
+        try {
+            $hosts    = @{}
+            $clusters = @{}
+            Get-View -ViewType ClusterComputeResource -Property Name -Server $srv -ErrorAction Stop |
+                ForEach-Object { $clusters[$_.MoRef.Value] = $_ }
+            Get-View -ViewType HostSystem -Property Name, Parent -Server $srv -ErrorAction Stop |
+                ForEach-Object { $hosts[$_.MoRef.Value] = $_ }
+
+            $vms = @()
+            $unreadable = 0
+            foreach ($view in @(Get-View -ViewType VirtualMachine -Property $VmProperties -Server $srv -ErrorAction Stop)) {
+                if (-not $view) { continue }
+                if (-not $view.Config) {
+                    # Inaccessible or orphaned VM - encryption state cannot be read
+                    $unreadable++
+                    Write-Log "[$($srv.Name)] $($view.Name): configuration not readable - not in the report" 'WARN'
+                    continue
+                }
+                $vms += ConvertTo-VmFacts -View $view -Server $srv
+            }
+
+            $inventory[$srv.Name] = [pscustomobject]@{
+                Server    = $srv
+                Providers = @(Get-ProviderRows -Server $srv)
+                Hosts     = $hosts
+                Clusters  = $clusters
+                VMs       = $vms
+            }
+            $enc = @($vms | Where-Object { $_.HomeKeyId -or $_.EncDisks.Count -gt 0 }).Count
+            Write-Log "[$($srv.Name)] $($vms.Count) VMs read, $enc encrypted, $unreadable not readable" 'OK'
+        }
+        catch {
+            Write-Log "[$($srv.Name)] Could not read inventory: $($_.Exception.Message)" 'ERROR'
+        }
+    }
+    if ($inventory.Count -eq 0) { throw 'No vCenter inventory could be read.' }
+    $inventory
+}
+
+function Get-VmPlacement {
+    param($Facts, $Inv)
+    $hostView = $Inv.Hosts[$Facts.HostId]
+    $cluster  = $null
+    if ($hostView -and $hostView.Parent) { $cluster = $Inv.Clusters[$hostView.Parent.Value] }
+    [pscustomobject]@{
+        HostName    = if ($hostView) { $hostView.Name } else { '' }
+        ClusterName = if ($cluster) { $cluster.Name } else { '' }
+        ClusterRef  = if ($cluster) { $cluster.MoRef } else { $null }
+    }
+}
+
+function Format-DiskKeys {
+    param($Disks)
+    (@($Disks | ForEach-Object { '{0}={1}/{2}' -f $_.Label, $_.Provider, $_.KeyId }) -join '; ')
+}
+
+# ============================================================================
+# OPTION 1 - REPORT
+# ============================================================================
+
+function Invoke-Report {
+    $inventory = Get-Inventory
+    $vmRows    = @()
+    $provRows  = @()
+
+    foreach ($inv in $inventory.Values) {
+        $provRows += $inv.Providers
+        $known = @($inv.Providers | ForEach-Object { $_.KeyProvider } | Select-Object -Unique)
+
+        foreach ($f in @($inv.VMs | Where-Object { $_.HomeKeyId -or $_.EncDisks.Count -gt 0 })) {
+            $place = Get-VmPlacement -Facts $f -Inv $inv
+            $used  = @(@($f.HomeProvider) + @($f.EncDisks | ForEach-Object { $_.Provider }) |
+                       Where-Object { $_ } | Select-Object -Unique)
+            $missing = @($used | Where-Object { $known -notcontains $_ })
+            $vmRows += [pscustomobject][ordered]@{
+                VMName             = $f.Name
+                Action             = ''
+                TargetKeyProvider  = ''
+                CurrentKeyProvider = $used -join ', '
+                vCenter            = $inv.Server.Name
+                VMId               = $f.VMId
+                Cluster            = $place.ClusterName
+                VMHost             = $place.HostName
+                PowerState         = $f.PowerState
+                CryptoState        = $f.CryptoState
+                HomeKeyId          = $f.HomeKeyId
+                EncryptedDisks     = $f.EncDisks.Count
+                TotalDisks         = $f.Disks.Count
+                DiskKeys           = Format-DiskKeys -Disks $f.EncDisks
+                Snapshots          = $f.HasSnapshot
+                CBTEnabled         = $f.Cbt
+                Template           = $f.Template
+                ProviderMissing    = $missing -join ', '
+            }
+        }
+    }
+
+    $vmPath   = Join-Path $OutputFolder "EncryptedVMs_$($script:Stamp).csv"
+    $provPath = Join-Path $OutputFolder "KeyProviders_$($script:Stamp).csv"
+
+    if ($vmRows.Count -gt 0) {
+        $vmRows = @($vmRows | Sort-Object vCenter, VMName)
+        $vmRows | Export-Csv -Path $vmPath -NoTypeInformation -Encoding UTF8
+        Show-Table -Rows $vmRows -Columns VMName, CurrentKeyProvider, vCenter, Cluster, PowerState, EncryptedDisks, TotalDisks
+        Write-Log "Encrypted VM report ($($vmRows.Count) VMs): $vmPath" 'OK'
+    }
+    else { Write-Log 'No encrypted VMs found.' 'WARN' }
+
+    if ($provRows.Count -gt 0) {
+        $provRows | Export-Csv -Path $provPath -NoTypeInformation -Encoding UTF8
+        Show-Table -Rows $provRows -Columns vCenter, KeyProvider, Type, vCenterDefault, KmsServer, ServerCertStatus, ServerCertExpires, ClientCertStatus, ClientCertExpires
+        Write-Log "Key provider and certificate report: $provPath" 'OK'
+    }
+    else { Write-Log 'No key providers found.' 'WARN' }
+
+    foreach ($r in @($vmRows | Where-Object { $_.ProviderMissing })) {
+        Write-Log "$($r.VMName): key provider '$($r.ProviderMissing)' is NOT registered on $($r.vCenter)" 'ERROR'
+    }
+    foreach ($r in $provRows) {
+        foreach ($side in 'Server', 'Client') {
+            $state = $r."${side}CertStatus"
+            if ($state -eq 'EXPIRED' -or $state -eq 'Expiring soon') {
+                Write-Log "$($r.KeyProvider) $($r.KmsServer): $side certificate $state ($($r."${side}CertExpires"))" 'WARN'
+            }
+        }
+    }
+    Write-Host "`nNext: copy the VM report to $CsvPath, type ReEncrypt in the Action column, then run option 2.`n" -ForegroundColor Cyan
+}
+
+# ============================================================================
+# BUILD THE PLAN FROM THE CSV (options 2 and 3)
+# ============================================================================
+
+function Get-DefaultProviderName {
+    param($Inv, $Place)
+    if ($Place.ClusterRef) {
+        # $true = fall back to the parent default when the cluster has none.
+        # An error here fails this VM only. It must not silently pick another provider.
+        $id = (Get-CryptoManager -Server $Inv.Server).GetDefaultKmsCluster($Place.ClusterRef, $true)
+        if ($id -and $id.Id) { return [string]$id.Id }
+    }
+    $row = @($Inv.Providers | Where-Object { $_.vCenterDefault })[0]
+    if ($row) { return [string]$row.KeyProvider }
+    return ''
+}
+
+# Returns a reason to skip the VM, or '' if it is safe to go ahead
+function Get-BlockReason {
+    param($Facts, $Inv, [string]$Target)
+
+    if (-not $Facts.HomeKeyId -and $Facts.EncDisks.Count -eq 0) { return 'VM is not encrypted' }
+    if ($Facts.Template)                       { return 'VM is a template' }
+    if ($Facts.Connection -ne 'connected')     { return "VM connection state is $($Facts.Connection)" }
+    if ($Facts.CryptoState -eq 'locked')       { return 'VM is locked - its current key is not available' }
+    if ($Facts.PowerState -eq 'suspended')     { return 'VM is suspended' }
+    if ($Facts.Branched)                       { return 'VM has more than one snapshot branch (not supported)' }
+    if (-not $Facts.HasSnapshot -and @($Facts.EncDisks | Where-Object { $_.HasParent }).Count -gt 0) {
+        return 'VM looks like a linked clone (not supported)'
+    }
+    if (-not $AllowPoweredOnWithCbt -and $Facts.Cbt -and $Facts.PowerState -eq 'poweredOn') {
+        return 'Powered on with CBT enabled - rekey can power the VM off (KB 387897). See $AllowPoweredOnWithCbt'
+    }
+    if (-not $AllowIndependentDisks -and @($Facts.EncDisks | Where-Object { $_.Independent }).Count -gt 0) {
+        return 'Encrypted independent disk may keep the old key (KB 457649). See $AllowIndependentDisks'
+    }
+
+    $known = @($Inv.Providers | ForEach-Object { $_.KeyProvider } | Select-Object -Unique)
+    foreach ($old in @(@($Facts.HomeProvider) + @($Facts.EncDisks | ForEach-Object { $_.Provider }) |
+                       Where-Object { $_ } | Select-Object -Unique)) {
+        if ($known -notcontains $old) { return "Current key provider '$old' is not registered on this vCenter" }
+    }
+
+    if (-not $Target) { return 'No TargetKeyProvider in the CSV and no default key provider is set' }
+    $row = @($Inv.Providers | Where-Object { $_.KeyProvider -eq $Target })[0]
+    if (-not $row) { return "Target key provider '$Target' not found on this vCenter" }
+    if ($row.Type -eq 'Native' -and $row.NativeBackedUp -eq $false) { return "Native key provider '$Target' has not been backed up" }
+    if ($row.OverallStatus -eq 'red') { return "Target key provider '$Target' status is red" }
+    return ''
+}
+
+function New-Plan {
+    param([string]$Mode)
+
+    if (-not (Test-Path -Path $CsvPath)) { throw "CSV not found: $CsvPath" }
+    $rows = @(Import-Csv -Path $CsvPath)
+    if ($rows.Count -eq 0) { throw "CSV is empty: $CsvPath" }
+    $columns = @($rows[0].PSObject.Properties | ForEach-Object { $_.Name })
+    foreach ($need in 'VMName', 'Action') {
+        if ($columns -notcontains $need) { throw "CSV is missing column '$need'. Found: $($columns -join ', ')" }
+    }
+    Write-Log "CSV loaded: $CsvPath ($($rows.Count) rows)"
+
+    $inventory = Get-Inventory
+    $seen = @{}
+    $plan = @()
+
+    foreach ($row in $rows) {
+        $name   = ([string]$row.VMName).Trim()
+        $action = ([string]$row.Action).Trim()
+        if (-not $name -or -not $action) { continue }
+
+        $item = [pscustomobject][ordered]@{
+            No = 0; VMName = $name; vCenter = ''; VMId = ''; Cluster = ''; VMHost = ''
+            OldKeyProvider = ''; TargetKeyProvider = ([string]$row.TargetKeyProvider).Trim(); TargetFrom = 'CSV'
+            Result = ''; Message = ''; Warning = ''
+            PowerStateBefore = ''; PowerStateAfter = ''
+            HomeKeyBefore = ''; HomeKeyAfter = ''; DiskKeysBefore = ''; DiskKeysAfter = ''
+            EncryptedDisks = 0; Started = ''; Finished = ''; RunMode = $Mode
+            Facts = $null; Inv = $null
+        }
+        $plan += $item
+
+        if ($action -ne 'ReEncrypt') {
+            $item.Result = 'Skipped'; $item.Message = "Action '$action' not recognised. Use ReEncrypt or leave blank"
+            continue
+        }
+
+        # Find the VM - exact name, narrowed by vCenter and VMId when the CSV has them
+        $wantVc = ([string]$row.vCenter).Trim()
+        $wantId = ([string]$row.VMId).Trim()
+        $found  = @()
+        foreach ($inv in $inventory.Values) {
+            if ($wantVc -and $inv.Server.Name -ne $wantVc) { continue }
+            foreach ($f in $inv.VMs) {
+                if ($f.Name -ne $name) { continue }
+                if ($wantId -and $f.VMId -ne $wantId) { continue }
+                $found += [pscustomobject]@{ Facts = $f; Inv = $inv }
+            }
+        }
+        if ($found.Count -eq 0) {
+            $item.Result = 'NotFound'; $item.Message = 'No VM matches this name, vCenter and VMId'
+            continue
+        }
+        if ($found.Count -gt 1) {
+            $item.Result = 'Ambiguous'; $item.Message = "$($found.Count) VMs share this name - fill in vCenter and VMId"
+            continue
+        }
+
+        $facts = $found[0].Facts
+        $inv   = $found[0].Inv
+        $place = Get-VmPlacement -Facts $facts -Inv $inv
+        $item.vCenter = $inv.Server.Name
+        $item.VMId    = $facts.VMId
+        $item.Cluster = $place.ClusterName
+        $item.VMHost  = $place.HostName
+        $item.Inv     = $inv
+
+        $id = '{0}|{1}' -f $item.vCenter, $item.VMId
+        if ($seen.ContainsKey($id)) {
+            $item.Result = 'Skipped'; $item.Message = 'Same VM is listed more than once - first row is used'
+            continue
+        }
+        $seen[$id] = $true
+
+        try {
+            if (-not $item.TargetKeyProvider) {
+                $item.TargetKeyProvider = Get-DefaultProviderName -Inv $inv -Place $place
+                $item.TargetFrom = 'Default'
+            }
+            Set-BeforeState -Item $item -Facts $facts
+            $reason = Get-BlockReason -Facts $facts -Inv $inv -Target $item.TargetKeyProvider
+            if ($reason) { $item.Result = 'Skipped'; $item.Message = $reason }
+        }
+        catch {
+            $item.Result = 'Failed'; $item.Message = "Pre-check failed: $($_.Exception.Message)"
+        }
+    }
+
+    if ($plan.Count -eq 0) { throw 'No rows have ReEncrypt in the Action column. Nothing to do.' }
+    $n = 0
+    foreach ($item in @($plan | Where-Object { -not $_.Result })) { $n++; $item.No = $n }
+    $plan
+}
+
+function Set-BeforeState {
+    param($Item, $Facts)
+    $Item.Facts            = $Facts
+    $Item.PowerStateBefore = $Facts.PowerState
+    $Item.HomeKeyBefore    = $Facts.HomeKeyId
+    $Item.DiskKeysBefore   = Format-DiskKeys -Disks $Facts.EncDisks
+    $Item.EncryptedDisks   = $Facts.EncDisks.Count
+    $Item.OldKeyProvider   = (@(@($Facts.HomeProvider) + @($Facts.EncDisks | ForEach-Object { $_.Provider }) |
+                               Where-Object { $_ } | Select-Object -Unique) -join ', ')
+    $warn = @()
+    if ($Facts.HasSnapshot) { $warn += 'has snapshots' }
+    if ($Facts.UsesIde -and $Facts.PowerState -eq 'poweredOn') { $warn += 'IDE device attached, may need power off' }
+    if ($Facts.Cbt -and $Facts.PowerState -eq 'poweredOn') { $warn += 'CBT on, may power off (KB 387897)' }
+    if (@($Facts.EncDisks | Where-Object { $_.Independent }).Count -gt 0) { $warn += 'independent disk (KB 457649)' }
+    $Item.Warning = $warn -join '; '
+}
+
+function Show-Plan {
+    param($Plan)
+    $ready = @($Plan | Where-Object { -not $_.Result })
+    $other = @($Plan | Where-Object { $_.Result })
+    if ($ready.Count -gt 0) {
+        Write-Host "`nREADY TO RE-ENCRYPT ($($ready.Count))" -ForegroundColor Cyan
+        Show-Table -Rows $ready -Columns No, VMName, vCenter, PowerStateBefore, OldKeyProvider, TargetKeyProvider, TargetFrom, EncryptedDisks, Warning
+    }
+    foreach ($i in $other) { Write-Log "$($i.VMName): $($i.Result) - $($i.Message)" 'WARN' }
+}
+
+# Turns 'all' or '1,3,5-7' into numbers. Throws on anything else.
+function ConvertTo-Selection {
+    param([string]$Text, [int]$Max)
+    if ($Text.Trim() -eq 'all') { return 1..$Max }
+    $picked = @()
+    foreach ($part in $Text.Split(',')) {
+        if ($part -match '^\s*(\d{1,6})\s*(?:-\s*(\d{1,6})\s*)?$') {
+            $from = [int]$Matches[1]
+            $to   = if ($Matches[2]) { [int]$Matches[2] } else { $from }
+            if ($from -lt 1 -or $to -gt $Max -or $from -gt $to) { throw "'$($part.Trim())' is outside 1-$Max" }
+            $picked += $from..$to
+        }
+        else { throw "'$($part.Trim())' is not a number or range" }
+    }
+    $picked | Sort-Object -Unique
+}
+
+function Export-Plan {
+    param($Plan, [string]$Path)
+    $Plan | Select-Object -Property * -ExcludeProperty Facts, Inv |
+        Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
+}
+
+# ============================================================================
+# VALIDATION
+# ============================================================================
+
+# Compares the VM now with the state before. Returns a list of problems (empty = good)
+function Get-ValidationProblems {
+    param($Before, $Now, [string]$Target)
+
+    if ($Before.HomeKeyId) {
+        if (-not $Now.HomeKeyId)                        { 'VM home is no longer encrypted' }
+        elseif ($Now.HomeKeyId -eq $Before.HomeKeyId)   { 'VM home key did not change' }
+        if ($Now.HomeKeyId -and $Now.HomeProvider -ne $Target) { "VM home uses provider '$($Now.HomeProvider)'" }
+    }
+    foreach ($old in $Before.EncDisks) {
+        $new = @($Now.Disks | Where-Object { $_.Key -eq $old.Key })[0]
+        if (-not $new)                       { "$($old.Label) is missing"; continue }
+        if (-not $new.KeyId)                 { "$($old.Label) is no longer encrypted"; continue }
+        if ($new.KeyId -eq $old.KeyId)       { "$($old.Label) key did not change" }
+        if ($new.Provider -ne $Target)       { "$($old.Label) uses provider '$($new.Provider)'" }
+    }
+    if ($Now.CryptoState -eq 'locked')       { 'VM is locked' }
+    if ($Now.Connection -ne 'connected')     { "VM connection state is $($Now.Connection)" }
+    if ($Now.PowerState -ne $Before.PowerState) { "POWER STATE CHANGED from $($Before.PowerState) to $($Now.PowerState)" }
+}
+
+function Set-AfterState {
+    param($Item, $Facts)
+    $Item.PowerStateAfter = $Facts.PowerState
+    $Item.HomeKeyAfter    = $Facts.HomeKeyId
+    $Item.DiskKeysAfter   = Format-DiskKeys -Disks $Facts.EncDisks
+}
+
+# ============================================================================
+# OPTIONS 2 AND 3 - PREVIEW / RE-ENCRYPT
+# ============================================================================
+
+function Invoke-Preview {
+    $plan = @(New-Plan -Mode 'Preview')
+    Show-Plan -Plan $plan
+    foreach ($i in @($plan | Where-Object { -not $_.Result })) {
+        $i.Result  = 'Preview'
+        $i.Message = "Would re-encrypt with a new key from '$($i.TargetKeyProvider)'"
+        Write-Log "$($i.VMName): $($i.Message)"
+    }
+    $path = Join-Path $OutputFolder "ReEncrypt_Preview_$($script:Stamp).csv"
+    Export-Plan -Plan $plan -Path $path
+    Write-Log "Preview only, no changes made. Report: $path" 'OK'
+}
+
+function Invoke-OneReEncrypt {
+    param($Item)
+
+    $srv = $Item.Inv.Server
+    $Item.Started = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    try {
+        # Read the VM again: time has passed since the plan was made
+        $before = Get-VmFactsById -VMId $Item.VMId -Server $srv
+        Set-BeforeState -Item $Item -Facts $before
+        $reason = Get-BlockReason -Facts $before -Inv $Item.Inv -Target $Item.TargetKeyProvider
+        if ($reason) {
+            $Item.Result = 'Skipped'; $Item.Message = $reason
+            Write-Log "$($Item.VMName): Skipped - $reason" 'WARN'
+            return
+        }
+
+        $provider = @(Get-KeyProvider -Name $Item.TargetKeyProvider -Server $srv -ErrorAction Stop)
+        if ($provider.Count -ne 1) { throw "Expected one key provider named '$($Item.TargetKeyProvider)', found $($provider.Count)" }
+        $vm = Get-VM -Id "VirtualMachine-$($Item.VMId)" -Server $srv -ErrorAction Stop
+
+        Write-Log "$($Item.VMName): re-encrypting VM home and $($before.EncDisks.Count) disk(s) with '$($Item.TargetKeyProvider)'..."
+        $setError = ''
+        try {
+            Set-VM -VM $vm -KeyProvider $provider[0] -Confirm:$false -ErrorAction Stop | Out-Null
+        }
+        catch { $setError = $_.Exception.Message }
+
+        # Always read back, even after an error: the task may have partly completed
+        $deadline = (Get-Date).AddSeconds($(if ($setError) { 0 } else { $ValidateTimeoutSec }))
+        while ($true) {
+            $now      = Get-VmFactsById -VMId $Item.VMId -Server $srv
+            $problems = @(Get-ValidationProblems -Before $before -Now $now -Target $Item.TargetKeyProvider)
+            if ($problems.Count -eq 0 -or (Get-Date) -ge $deadline) { break }
+            Start-Sleep -Seconds 5
+        }
+        Set-AfterState -Item $Item -Facts $now
+
+        if ($setError) {
+            $Item.Result = 'Failed'; $Item.Message = "$setError | State now: $($problems -join '; ')"
+        }
+        elseif ($problems.Count -gt 0) {
+            $Item.Result = 'ValidationFailed'; $Item.Message = $problems -join '; '
+        }
+        else {
+            $Item.Result = 'Success'; $Item.Message = 'New key confirmed on VM home and all encrypted disks'
+        }
+    }
+    catch {
+        $Item.Result = 'Failed'; $Item.Message = $_.Exception.Message
+    }
+    finally {
+        $Item.Finished = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    }
+    Write-Log "$($Item.VMName): $($Item.Result) - $($Item.Message)" $(if ($Item.Result -eq 'Success') { 'OK' } else { 'ERROR' })
+}
+
+function Invoke-ReEncrypt {
+    $plan = @(New-Plan -Mode 'Live')
+    Show-Plan -Plan $plan
+    $path  = Join-Path $OutputFolder "ReEncrypt_Live_$($script:Stamp).csv"
+    $ready = @($plan | Where-Object { -not $_.Result })
+    if ($ready.Count -eq 0) {
+        Export-Plan -Plan $plan -Path $path
+        Write-Log "No VM passed the checks. Nothing changed. Report: $path" 'WARN'
+        return
+    }
+
+    # Choose which VMs
+    $numbers = $null
+    while (-not $numbers) {
+        $answer = Read-Host "Which VMs? Type all, or numbers such as 1,3,5-7 (blank = cancel)"
+        if (-not $answer.Trim()) { Write-Log 'Cancelled. Nothing changed.' 'WARN'; return }
+        try { $numbers = @(ConvertTo-Selection -Text $answer -Max $ready.Count) }
+        catch { Write-Host $_.Exception.Message -ForegroundColor Red }
+    }
+    foreach ($i in @($ready | Where-Object { $numbers -notcontains $_.No })) {
+        $i.Result = 'NotSelected'; $i.Message = 'Not chosen by operator'
+    }
+    $chosen = @($ready | Where-Object { $numbers -contains $_.No })
+
+    Write-Host "`nWILL RE-ENCRYPT ($($chosen.Count)):" -ForegroundColor Red
+    Show-Table -Rows $chosen -Columns No, VMName, vCenter, PowerStateBefore, OldKeyProvider, TargetKeyProvider, Warning
+    if ((Read-Host 'Type REENCRYPT to go ahead') -cne 'REENCRYPT') {
+        Write-Log 'Not confirmed. Nothing changed.' 'WARN'
+        return
+    }
+    Write-Log "Confirmed by $($env:USERNAME): $($chosen.Count) VM(s)"
+
+    $failRun = 0
+    $stop    = ''
+    $count   = 0
+    try {
+        foreach ($item in $chosen) {
+            if ($stop) { $item.Result = 'NotRun'; $item.Message = $stop; continue }
+            $count++
+            Write-Progress -Activity 'Re-encrypting VMs' -Status "$count of $($chosen.Count): $($item.VMName)" -PercentComplete (100 * ($count - 1) / $chosen.Count)
+            Invoke-OneReEncrypt -Item $item
+            Export-Plan -Plan $plan -Path $path     # Saved after every VM
+
+            if ($item.Result -eq 'Success') { $failRun = 0 }
+            elseif ($item.Result -ne 'Skipped') { $failRun++ }
+            if ($item.Message -match 'POWER STATE CHANGED') { $stop = "Run stopped: $($item.VMName) changed power state" }
+            elseif ($failRun -ge $MaxFailuresInARow) { $stop = "Run stopped after $failRun failures in a row" }
+            if ($stop) { Write-Log $stop 'ERROR' }
+        }
+
+        # Second look at every success, in case a VM changed after its own check
+        foreach ($item in @($chosen | Where-Object { $_.Result -eq 'Success' })) {
+            try {
+                $now      = Get-VmFactsById -VMId $item.VMId -Server $item.Inv.Server
+                $problems = @(Get-ValidationProblems -Before $item.Facts -Now $now -Target $item.TargetKeyProvider)
+                Set-AfterState -Item $item -Facts $now
+            }
+            catch { $problems = @("Final check failed: $($_.Exception.Message)") }
+            if ($problems.Count -gt 0) {
+                $item.Result = 'ValidationFailed'; $item.Message = $problems -join '; '
+                Write-Log "$($item.VMName): final check - $($item.Message)" 'ERROR'
+            }
+        }
+    }
+    finally {
+        # Also runs if you press Stop in ISE
+        Write-Progress -Activity 'Re-encrypting VMs' -Completed
+        foreach ($i in @($plan | Where-Object { -not $_.Result })) { $i.Result = 'NotRun'; $i.Message = 'Run was interrupted' }
+        Export-Plan -Plan $plan -Path $path
+    }
+
+    Show-Table -Rows @($plan | Group-Object Result) -Columns Name, Count
+    Write-Log "Results: $path" 'OK'
+    Write-Log 'Keep the OLD key provider until no VM, snapshot or backup needs it.' 'WARN'
+}
+
+# ============================================================================
+# OPTION 4 - VALIDATE AN EARLIER RUN
+# ============================================================================
+
+function Invoke-Validate {
+    $latest = @(Get-ChildItem -Path $OutputFolder -Filter 'ReEncrypt_Live_*.csv' | Sort-Object Name -Descending)[0]
+    $default = if ($latest) { $latest.FullName } else { '' }
+    $path = Read-Host "Results CSV to check (blank = $default)"
+    if (-not $path.Trim()) { $path = $default }
+    $path = $path.Trim().Trim('"')
+    if (-not $path -or -not (Test-Path -Path $path)) { throw "Results CSV not found: $path" }
+
+    $rows = @(Import-Csv -Path $path | Where-Object { $_.Result -in 'Success', 'ValidationFailed', 'Failed' -and $_.VMId })
+    if ($rows.Count -eq 0) { throw 'That CSV has no VMs that were re-encrypted.' }
+    Write-Log "Validating $($rows.Count) VM(s) from $path"
+
+    $out = @()
+    foreach ($r in $rows) {
+        $problems = @()
+        $now = $null
+        $srv = @($script:Servers | Where-Object { $_.Name -eq $r.vCenter })[0]
+        try {
+            if (-not $srv) { throw "Not connected to $($r.vCenter)" }
+            $now = Get-VmFactsById -VMId $r.VMId -Server $srv
+            if ($r.HomeKeyBefore) {
+                if (-not $now.HomeKeyId)                      { $problems += 'VM home is no longer encrypted' }
+                elseif ($now.HomeKeyId -eq $r.HomeKeyBefore)  { $problems += 'VM home still uses the old key' }
+                if ($now.HomeKeyId -and $now.HomeProvider -ne $r.TargetKeyProvider) { $problems += "VM home uses provider '$($now.HomeProvider)'" }
+            }
+            foreach ($d in $now.EncDisks) {
+                if ($r.DiskKeysBefore -like "*$($d.KeyId)*") { $problems += "$($d.Label) still uses the old key" }
+                if ($d.Provider -ne $r.TargetKeyProvider)    { $problems += "$($d.Label) uses provider '$($d.Provider)'" }
+            }
+            if ($now.EncDisks.Count -lt [int]$r.EncryptedDisks) { $problems += "Encrypted disks: $($now.EncDisks.Count), was $($r.EncryptedDisks)" }
+            if ($now.CryptoState -eq 'locked')   { $problems += 'VM is locked' }
+            if ($now.Connection -ne 'connected') { $problems += "VM connection state is $($now.Connection)" }
+        }
+        catch { $problems += "Could not check: $($_.Exception.Message)" }
+
+        $result = if ($problems.Count -eq 0) { 'PASS' } else { 'FAIL' }
+        $out += [pscustomobject][ordered]@{
+            VMName            = $r.VMName
+            vCenter           = $r.vCenter
+            VMId              = $r.VMId
+            TargetKeyProvider = $r.TargetKeyProvider
+            Validation        = $result
+            Problems          = $problems -join '; '
+            PowerStateBefore  = $r.PowerStateBefore
+            PowerStateNow     = if ($now) { $now.PowerState } else { '' }
+            HomeKeyNow        = if ($now) { $now.HomeKeyId } else { '' }
+            DiskKeysNow       = if ($now) { Format-DiskKeys -Disks $now.EncDisks } else { '' }
+        }
+        if ($now -and $now.PowerState -ne $r.PowerStateBefore) {
+            Write-Log "$($r.VMName): power state is $($now.PowerState), was $($r.PowerStateBefore) before the rekey" 'WARN'
+        }
+        Write-Log "$($r.VMName): $result $($problems -join '; ')" $(if ($result -eq 'PASS') { 'OK' } else { 'ERROR' })
+    }
+    $outPath = Join-Path $OutputFolder "ReEncrypt_Validation_$($script:Stamp).csv"
+    $out | Export-Csv -Path $outPath -NoTypeInformation -Encoding UTF8
+    Show-Table -Rows @($out | Group-Object Validation) -Columns Name, Count
+    Write-Log "Validation report: $outPath" 'OK'
+}
+
+# ============================================================================
+# MENU
+# ============================================================================
+
+function Start-ReEncryptTool {
+    # Set inside the function so nothing leaks into your ISE session
+    $ErrorActionPreference = 'Stop'
+    $script:Servers       = @()
+    $script:OpenedServers = @()
+    $script:Stamp         = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+    New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
+    $script:LogPath = Join-Path $OutputFolder "ReEncrypt_$($script:Stamp).log"
+
+    try {
+        Write-Log "Started by $($env:USERNAME) on $($env:COMPUTERNAME), PowerShell $($PSVersionTable.PSVersion), $($Host.Name)"
+        foreach ($cmd in 'Connect-VIServer', 'Set-VM', 'Get-KeyProvider') {
+            if (-not (Get-Command -Name $cmd -ErrorAction SilentlyContinue)) {
+                throw "$cmd not found. Install PowerCLI 12.3 or later."
+            }
+        }
+        if (-not (Get-Command -Name Set-VM).Parameters.ContainsKey('KeyProvider')) {
+            throw 'This Set-VM has no -KeyProvider parameter. Update to PowerCLI 12.3 or later.'
+        }
+        $cfg = @{ DefaultVIServerMode = 'Multiple'; Scope = 'Session'; Confirm = $false }
+        if ($IgnoreInvalidCerts) { $cfg.InvalidCertificateAction = 'Ignore' }
+        Set-PowerCLIConfiguration @cfg | Out-Null
+        Connect-AllVCenters
+
+        while ($true) {
+            Write-Host ''
+            Write-Host '=== VM ENCRYPTION KEY TOOL ===' -ForegroundColor Cyan
+            Write-Host '  1. Report encrypted VMs, key providers and KMS certificates'
+            Write-Host '  2. Preview re-encrypt from CSV (no changes)'
+            Write-Host '  3. Re-encrypt from CSV (LIVE)' -ForegroundColor Red
+            Write-Host '  4. Validate an earlier re-encrypt run'
+            Write-Host '  5. Exit'
+            $choice = (Read-Host 'Choose 1-5').Trim()
+            $script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            try {
+                switch ($choice) {
+                    '1'     { Invoke-Report }
+                    '2'     { Invoke-Preview }
+                    '3'     { Invoke-ReEncrypt }
+                    '4'     { Invoke-Validate }
+                    '5'     { return }
+                    default { Write-Host 'Please type a number from 1 to 5.' -ForegroundColor Yellow }
+                }
+            }
+            catch { Write-Log $_.Exception.Message 'ERROR' }   # Back to the menu
+        }
+    }
+    catch { Write-Log $_.Exception.Message 'ERROR' }
+    finally {
+        # Only close connections this script opened
+        foreach ($srv in $script:OpenedServers) {
+            Disconnect-VIServer -Server $srv -Confirm:$false -ErrorAction SilentlyContinue
+        }
+        Write-Host "Log: $($script:LogPath)" -ForegroundColor Green
+    }
+}
+
+Start-ReEncryptTool
