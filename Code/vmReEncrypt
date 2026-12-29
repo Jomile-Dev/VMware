@@ -19,18 +19,43 @@
 # ============================================================================
 #
 # HOW TO USE
-#   1. Run option 1. It writes EncryptedVMs_<time>.csv to the Reports folder.
+#   1. Run option 1. It writes EncryptedVMs_<time>.csv to $MainDirectory.
 #   2. Copy that file to $CsvPath (below). In the Action column type ReEncrypt
 #      for each VM you want. Leave Action blank to do nothing for that VM.
 #   3. TargetKeyProvider: type a provider name, or leave blank to use the
 #      default key provider of the VM's cluster (or of the vCenter if none).
 #   4. Run option 2, check the preview, then run option 3.
 #
-# CSV COLUMNS
-#   VMName, Action        - required
-#   TargetKeyProvider     - optional
-#   vCenter, VMId         - optional, filled in by option 1. They identify the
-#                           exact VM when two VMs share a name.
+# CSV FORMAT (comma-separated, saved at $CsvPath)
+#   Column names must match these. Order does not matter. Extra columns are ignored.
+#
+#   Column             Required  Accepts
+#   -----------------  --------  ---------------------------------------------
+#   VMName             Yes       Exact VM name as shown in vCenter
+#   Action             Yes       ReEncrypt, or blank = do nothing for that VM
+#   TargetKeyProvider  No        Key provider name as shown in vCenter
+#                                Blank = default provider of the VM's cluster
+#   vCenter            No        vCenter name, exactly as in $vCenterServers
+#   VMId               No        VM ID such as vm-1234 (filled in by option 1)
+#
+#   If two VMs share a name, fill in vCenter and VMId. Otherwise that row is
+#   skipped as Ambiguous.
+#
+#   Smallest example:
+#     VMName,Action
+#     app01,ReEncrypt
+#     app02,ReEncrypt
+#     app03,
+#
+#   Full example:
+#     VMName,Action,TargetKeyProvider,vCenter,VMId
+#     app01,ReEncrypt,NKP-New,vcenter01.domain.com,vm-1234
+#     app02,ReEncrypt,,vcenter01.domain.com,vm-1235
+#     app03,,,vcenter02.domain.com,vm-88
+#
+#     app01 = re-encrypted with a new key from NKP-New
+#     app02 = re-encrypted with its cluster's default provider
+#     app03 = left alone
 # ============================================================================
 
 # ============================================================================
@@ -43,9 +68,9 @@ $vCenterServers = @(
     '<vcenter-02-fqdn>'
 )
 
-$MainDirectory   = 'C:\Temp\VMReEncrypt'                     # Main working directory
+# The one folder used for everything: your CSV, the reports and the logs
+$MainDirectory   = 'C:\Temp\VMReEncrypt'
 $CsvPath         = Join-Path $MainDirectory 'reencrypt-list.csv'
-$OutputFolder    = Join-Path $MainDirectory 'Reports'        # CSV reports and logs
 
 $IgnoreInvalidCerts = $true    # $true = accept self-signed vCenter certificates
 $CertWarnDays       = 60       # Flag KMS certificates that expire within this many days
@@ -355,8 +380,8 @@ function Invoke-Report {
         }
     }
 
-    $vmPath   = Join-Path $OutputFolder "EncryptedVMs_$($script:Stamp).csv"
-    $provPath = Join-Path $OutputFolder "KeyProviders_$($script:Stamp).csv"
+    $vmPath   = Join-Path $MainDirectory "EncryptedVMs_$($script:Stamp).csv"
+    $provPath = Join-Path $MainDirectory "KeyProviders_$($script:Stamp).csv"
 
     if ($vmRows.Count -gt 0) {
         $vmRows = @($vmRows | Sort-Object vCenter, VMName)
@@ -627,7 +652,7 @@ function Invoke-Preview {
         $i.Message = "Would re-encrypt with a new key from '$($i.TargetKeyProvider)'"
         Write-Log "$($i.VMName): $($i.Message)"
     }
-    $path = Join-Path $OutputFolder "ReEncrypt_Preview_$($script:Stamp).csv"
+    $path = Join-Path $MainDirectory "ReEncrypt_Preview_$($script:Stamp).csv"
     Export-Plan -Plan $plan -Path $path
     Write-Log "Preview only, no changes made. Report: $path" 'OK'
 }
@@ -691,7 +716,7 @@ function Invoke-OneReEncrypt {
 function Invoke-ReEncrypt {
     $plan = @(New-Plan -Mode 'Live')
     Show-Plan -Plan $plan
-    $path  = Join-Path $OutputFolder "ReEncrypt_Live_$($script:Stamp).csv"
+    $path  = Join-Path $MainDirectory "ReEncrypt_Live_$($script:Stamp).csv"
     $ready = @($plan | Where-Object { -not $_.Result })
     if ($ready.Count -eq 0) {
         Export-Plan -Plan $plan -Path $path
@@ -769,7 +794,7 @@ function Invoke-ReEncrypt {
 # ============================================================================
 
 function Invoke-Validate {
-    $latest = @(Get-ChildItem -Path $OutputFolder -Filter 'ReEncrypt_Live_*.csv' | Sort-Object Name -Descending)[0]
+    $latest = @(Get-ChildItem -Path $MainDirectory -Filter 'ReEncrypt_Live_*.csv' | Sort-Object Name -Descending)[0]
     $default = if ($latest) { $latest.FullName } else { '' }
     $path = Read-Host "Results CSV to check (blank = $default)"
     if (-not $path.Trim()) { $path = $default }
@@ -821,7 +846,7 @@ function Invoke-Validate {
         }
         Write-Log "$($r.VMName): $result $($problems -join '; ')" $(if ($result -eq 'PASS') { 'OK' } else { 'ERROR' })
     }
-    $outPath = Join-Path $OutputFolder "ReEncrypt_Validation_$($script:Stamp).csv"
+    $outPath = Join-Path $MainDirectory "ReEncrypt_Validation_$($script:Stamp).csv"
     $out | Export-Csv -Path $outPath -NoTypeInformation -Encoding UTF8
     Show-Table -Rows @($out | Group-Object Validation) -Columns Name, Count
     Write-Log "Validation report: $outPath" 'OK'
@@ -837,8 +862,8 @@ function Start-ReEncryptTool {
     $script:Servers = @()
     $script:Stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 
-    New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
-    $script:LogPath = Join-Path $OutputFolder "ReEncrypt_$($script:Stamp).log"
+    New-Item -ItemType Directory -Path $MainDirectory -Force | Out-Null
+    $script:LogPath = Join-Path $MainDirectory "ReEncrypt_$($script:Stamp).log"
 
     try {
         Write-Log "Started by $($env:USERNAME) on $($env:COMPUTERNAME), PowerShell $($PSVersionTable.PSVersion), $($Host.Name)"
