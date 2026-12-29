@@ -47,10 +47,6 @@ $MainDirectory   = 'C:\Temp\VMReEncrypt'                     # Main working dire
 $CsvPath         = Join-Path $MainDirectory 'reencrypt-list.csv'
 $OutputFolder    = Join-Path $MainDirectory 'Reports'        # CSV reports and logs
 
-# Saved credential file. If it does not exist you are prompted instead.
-# Create it with: Get-Credential | Export-Clixml -Path 'C:\Temp\VMReEncrypt\vcenter_creds.xml'
-$CredentialPath  = Join-Path $MainDirectory 'vcenter_creds.xml'
-
 $IgnoreInvalidCerts = $true    # $true = accept self-signed vCenter certificates
 $CertWarnDays       = 60       # Flag KMS certificates that expire within this many days
 $ValidateTimeoutSec = 60       # How long to wait for the new key to show on a VM
@@ -91,30 +87,17 @@ function Show-Table {
 # ============================================================================
 
 function Connect-AllVCenters {
-    $cred = $null
-    if (Test-Path -Path $CredentialPath) {
-        $cred = Import-Clixml -Path $CredentialPath
-        Write-Log "Credentials loaded from $CredentialPath"
-    }
-
     $names = @($vCenterServers | Where-Object { $_ -and $_.Trim() -and $_ -notlike '<*' } |
                ForEach-Object { $_.Trim() } | Select-Object -Unique)
     if ($names.Count -eq 0) { throw 'Set $vCenterServers at the top of the script first.' }
 
+    # Prompt on every run. Credentials are never saved. One login is used for all vCenters.
+    $cred = Get-Credential -Message 'Enter vCenter credentials'
+    if (-not $cred) { throw 'No credentials provided.' }
+
     foreach ($name in $names) {
-        # ISE keeps sessions open between runs - reuse one and leave it open afterwards
-        $existing = @($global:DefaultVIServers | Where-Object { $_.Name -eq $name -and $_.IsConnected })
-        if ($existing.Count -gt 0) {
-            $script:Servers += $existing[0]
-            Write-Log "[$name] Using the connection that is already open" 'OK'
-            continue
-        }
-        if (-not $cred) { $cred = Get-Credential -Message 'Enter vCenter credentials' }
-        if (-not $cred) { throw 'No credentials provided.' }
         try {
-            $srv = Connect-VIServer -Server $name -Credential $cred -ErrorAction Stop
-            $script:Servers += $srv
-            $script:OpenedServers += $srv
+            $script:Servers += Connect-VIServer -Server $name -Credential $cred -ErrorAction Stop
             Write-Log "[$name] Connected" 'OK'
         }
         catch {
@@ -851,9 +834,8 @@ function Invoke-Validate {
 function Start-ReEncryptTool {
     # Set inside the function so nothing leaks into your ISE session
     $ErrorActionPreference = 'Stop'
-    $script:Servers       = @()
-    $script:OpenedServers = @()
-    $script:Stamp         = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $script:Servers = @()
+    $script:Stamp   = Get-Date -Format 'yyyyMMdd-HHmmss'
 
     New-Item -ItemType Directory -Path $OutputFolder -Force | Out-Null
     $script:LogPath = Join-Path $OutputFolder "ReEncrypt_$($script:Stamp).log"
@@ -898,8 +880,7 @@ function Start-ReEncryptTool {
     }
     catch { Write-Log $_.Exception.Message 'ERROR' }
     finally {
-        # Only close connections this script opened
-        foreach ($srv in $script:OpenedServers) {
+        foreach ($srv in $script:Servers) {
             Disconnect-VIServer -Server $srv -Confirm:$false -ErrorAction SilentlyContinue
         }
         Write-Host "Log: $($script:LogPath)" -ForegroundColor Green
