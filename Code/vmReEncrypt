@@ -10,7 +10,8 @@
 #   5. Exit
 #
 # Re-encrypt here is a SHALLOW rekey: it replaces the key encryption key on the
-# VM home and all encrypted disks. Disk data is not rewritten.
+# VM home and all encrypted disks. Disk data is not rewritten. Disks that are not
+# encrypted are left as they are.
 #
 # Works in PowerShell ISE (Windows PowerShell 5.1): open the file, press F5.
 # Requires: VMware PowerCLI 12.3 or later (Set-VM -KeyProvider)
@@ -268,7 +269,7 @@ function ConvertTo-VmFacts {
         EncDisks     = @($disks | Where-Object { $_.KeyId })
         HasSnapshot  = [bool]$View.Snapshot
         Branched     = if ($View.Snapshot) { Test-SnapshotBranch -Nodes $View.Snapshot.RootSnapshotList } else { $false }
-        UsesIde      = (@($devices | Where-Object { $_.ControllerKey -and $ideKeys -contains $_.ControllerKey }).Count -gt 0)
+        HasIde       = ($ideKeys.Count -gt 0)
     }
 }
 
@@ -434,6 +435,9 @@ function Get-BlockReason {
     param($Facts, $Inv, [string]$Target)
 
     if (-not $Facts.HomeKeyId -and $Facts.EncDisks.Count -eq 0) { return 'VM is not encrypted' }
+    if ($Facts.EncDisks.Count -gt 0 -and $Facts.EncDisks.Count -lt $Facts.Disks.Count) {
+        return 'Some disks are encrypted and some are not - use vCenter for this VM so the plain disks stay plain'
+    }
     if ($Facts.Template)                       { return 'VM is a template' }
     if ($Facts.Connection -ne 'connected')     { return "VM connection state is $($Facts.Connection)" }
     if ($Facts.CryptoState -eq 'locked')       { return 'VM is locked - its current key is not available' }
@@ -568,7 +572,7 @@ function Set-BeforeState {
                                Where-Object { $_ } | Select-Object -Unique) -join ', ')
     $warn = @()
     if ($Facts.HasSnapshot) { $warn += 'has snapshots' }
-    if ($Facts.UsesIde -and $Facts.PowerState -eq 'poweredOn') { $warn += 'IDE device attached, may need power off' }
+    if ($Facts.HasIde -and $Facts.PowerState -eq 'poweredOn') { $warn += 'has IDE controller, may need power off' }
     if ($Facts.Cbt -and $Facts.PowerState -eq 'poweredOn') { $warn += 'CBT on, may power off (KB 387897)' }
     if (@($Facts.EncDisks | Where-Object { $_.Independent }).Count -gt 0) { $warn += 'independent disk (KB 457649)' }
     $Item.Warning = $warn -join '; '
@@ -620,6 +624,10 @@ function Get-ValidationProblems {
         if (-not $Now.HomeKeyId)                        { 'VM home is no longer encrypted' }
         elseif ($Now.HomeKeyId -eq $Before.HomeKeyId)   { 'VM home key did not change' }
         if ($Now.HomeKeyId -and $Now.HomeProvider -ne $Target) { "VM home uses provider '$($Now.HomeProvider)'" }
+    }
+    foreach ($plain in @($Before.Disks | Where-Object { -not $_.KeyId })) {
+        $new = @($Now.Disks | Where-Object { $_.Key -eq $plain.Key })[0]
+        if ($new -and $new.KeyId) { "$($plain.Label) was NOT encrypted before and is now" }
     }
     foreach ($old in $Before.EncDisks) {
         $new = @($Now.Disks | Where-Object { $_.Key -eq $old.Key })[0]
@@ -680,7 +688,11 @@ function Invoke-OneReEncrypt {
         Write-Log "$($Item.VMName): re-encrypting VM home and $($before.EncDisks.Count) disk(s) with '$($Item.TargetKeyProvider)'..."
         $setError = ''
         try {
-            Set-VM -VM $vm -KeyProvider $provider[0] -Confirm:$false -ErrorAction Stop | Out-Null
+            $setArgs = @{ VM = $vm; KeyProvider = $provider[0]; Confirm = $false; ErrorAction = 'Stop' }
+            # Only the VM home is encrypted (typical for a vTPM): leave the plain disks alone.
+            # Without this switch Set-VM also applies encryption to the disks.
+            if ($before.EncDisks.Count -eq 0) { $setArgs.SkipHardDisks = $true }
+            Set-VM @setArgs | Out-Null
         }
         catch { $setError = $_.Exception.Message }
 
@@ -872,8 +884,9 @@ function Start-ReEncryptTool {
                 throw "$cmd not found. Install PowerCLI 12.3 or later."
             }
         }
-        if (-not (Get-Command -Name Set-VM).Parameters.ContainsKey('KeyProvider')) {
-            throw 'This Set-VM has no -KeyProvider parameter. Update to PowerCLI 12.3 or later.'
+        $setVm = (Get-Command -Name Set-VM).Parameters
+        if (-not $setVm.ContainsKey('KeyProvider') -or -not $setVm.ContainsKey('SkipHardDisks')) {
+            throw 'This Set-VM has no -KeyProvider or -SkipHardDisks parameter. Update to PowerCLI 12.3 or later.'
         }
         $cfg = @{ DefaultVIServerMode = 'Multiple'; Scope = 'Session'; Confirm = $false }
         if ($IgnoreInvalidCerts) { $cfg.InvalidCertificateAction = 'Ignore' }
